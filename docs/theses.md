@@ -1,6 +1,6 @@
 # Twelve theses
 
-These are the working doctrine of Pyra, formerly python-gate. They describe the Level 3 world this repository builds today. What Level 4 might become is below the theses. It is a direction. It is not code in this tree.
+These are the working doctrine of Pyra, formerly python-gate. They describe the Level 3 world this repository builds today. The reconciled v1.0 / Level 4 direction is below the theses. It is not yet implemented in this tree.
 
 1. **The Python environment is part of the program.** An interpreter, a set of wheels, and a script are one artifact. Shipping the script alone is a wish.
 
@@ -24,24 +24,16 @@ These are the working doctrine of Pyra, formerly python-gate. They describe the 
 
 11. **One Python set.** `devShells.default` and `packages.default` share the same interpreter and the same uv2nix overlay. Editables on the shell are a lens, not a second world. The peace treaty (`UV_NO_SYNC`, `UV_PYTHON`, `UV_PYTHON_DOWNLOADS=never`, unset `PYTHONPATH`) is how they stay one.
 
-12. **What this template builds today is Level 3.** Pure Python. No native extension in the closure. Level 4 — PyO3/maturin kernels, Bend 2 components with machine-checked laws, optional CUDA, same store path — is the direction being explored. Level 2 is still not bit-identical.
+12. **What this template builds today is Level 3.** Pure Python. No native extension in the closure. Level 4 — a 6-plane closed-world ML runtime (Carat C23 ABI, Lean 4 proofs, Rust spine/PyO3, Gleam OTP PID 1, Python `uv2nix` co-processor, optional Metal/CUDA) — is the target direction. Level 2 is still not bit-identical.
 
-## Where Level 4 might go
+## Where Level 4 goes (v1.0 Direction)
 
-The same gate, a wider world. Ordinary Python would stay the control plane. Native code would be allowed in only when Nix evaluates it, and it would live in the same virtualenv.
+The same Nix gate, inverted for fault isolation and split-horizon verification. Earlier sketches considered Bend 2 alongside a Python control plane; v1.0 retires Bend 2 and separates six strict planes:
 
-Three ideas are in play:
+- **Carat (C23)** for bit-exact, zero-allocation shared-memory descriptors, epoch fencing, and DLPack guards, checked by Carat's Clang 23 extractor, Rust judge, CBMC 6.11 prover, and law mutation.
+- **Lean 4** (`lenianiva/lean4-nix` + `lean4checker`) for unbounded-$N$ sharding bijections, collective schedule deadlock proofs, and crash-invariant `RngTree` laws at build time (emitting static tables, never linking `libleanshared` into the memory spine), plus an isolated runtime RLVR verifier pool.
+- **Rust** (`crane` + `PyO3`/`maturin`) as the star-topology FFI hub owning persistent cross-platform host SHM (`memfd` on Linux, `shm_open` + `SCM_RIGHTS` on Darwin) and zero-copy host DLPack handoff.
+- **Gleam (BEAM/OTP)** (`arnarg/nix-gleam`) as PID 1 process supervisor with zero native NIFs, communicating over framed 32-byte Unix domain socket doorbells.
+- **Python (`uv2nix`)** as the sealed GPU compute co-processor (`@pyra.*` SDK, PyTorch/JAX/MLX/Triton), with explicit CPU (`default`), Apple Silicon (`aarch64-darwin.metal`), and Linux NVIDIA (`x86_64-linux.cuda`, sealed `DT_RUNPATH`) closure modes.
 
-- **PyO3 / maturin** for performance-critical or ecosystem-shaped kernels (sampling, tokenizers, loaders, rust-numpy interop, small CUDA kernels).
-- **Bend 2** for components whose properties are stated as laws and checked by the Bend compiler before the extension is built. Shape-safe transforms, proved round-trips, tree-parallel reductions, policy pieces.
-- **CUDA as an explicit mode.** CPU would remain what you get when you ask for nothing. torch, JAX, and anything else that needs the GPU would receive `cudaPackages` only under that mode.
-
-Open questions, none of them settled here:
-
-- crane, or a lighter Cargo lock import plus build-system overlays, for the Rust build?
-- bend-python, or a thin CFFI/PyO3 wrapper around Bend-generated C, as the bridge into CPython?
-- The intent is that an open or false Bend proof stops the product from building. How should `LAWS.bend` and `PROOF.bend` be wired so that is true, and so the resulting extension imports like any other module?
-- How is the CUDA overlay selected so it stays opt-in and still evaluates to one closure?
-- When a project actually contains Bend components, agent grading would grow a proof check. What is the smallest addition that does that and stays quiet on pure-Python projects?
-
-The pure-Python path, the peace treaty, and the two lockfiles stay in every version of this picture. This direction is not a plan to replace PyTorch or JAX for dense linear algebra. Maturin and a Bend bridge are the two extension paths under discussion. Other native build systems can be added later by the same overlay mechanism, if they earn it. Bend on GPU is available only where Bend's own backends allow it; CPU and proofs are the part worth getting right first.
+The pure-Python Level 3 template (`templates.default`), the peace treaty, and `uv sync --locked` stay preserved as Pyra evolves across milestones M0–M4. Dense contiguous linear algebra stays in PyTorch, JAX, or MLX; synchronous fault-tolerant NCCL communicator recovery is explicitly deferred past v1.0.
