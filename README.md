@@ -12,7 +12,7 @@ Pyra is a closed-world hybrid runtime for Python, aimed at ML work. Nix is the g
 nix flake new -t github:Hedronite/pyra ./my-app
 ```
 
-What this tree builds today is Level 3: pure Python, one virtualenv, a wrapped application. CUDA, PyO3, and Bend are the Level 4 direction, described below. They are not in this tree.
+What this tree builds today is **Level 3**: pure Python, one virtualenv, a wrapped application (`templates.default`). The **v1.0 / Level 4** closed-world 6-plane ML runtime direction (Nix + Carat C23 + Lean 4 + Rust spine + Gleam OTP + Python co-processor, plus Apple Silicon Metal and Linux CUDA modes) is described below. It is not yet implemented in this tree.
 
 `mkVirtualEnv` / `withPackages` builds a world; `mkApplication` / `wrapProgram` locks the door; nix-ld is the FHS lie (Level 2).
 
@@ -28,40 +28,38 @@ This repository is the working example *and* the cloneable template.
 | 1 | `uv.lock` / `poetry.lock` | Packages are pinned. Builders are still the host. Not a closure |
 | 2 | nix-ld / steam-run / `LD_LIBRARY_PATH` | A wheel can run. This is the FHS lie: not bit-identical |
 | **3** | **uv2nix `mkVirtualEnv` + `mkApplication`. This template, today** | Pure Python. The closure is the product |
-| 4 | The same closure, plus native code that Nix evaluated in | Direction only. PyO3/maturin kernels, Bend 2 components with machine-checked laws, optional CUDA. Not in this tree |
+| 4 | The same closed-world Nix gate, extended into a 6-plane ML runtime | Direction only. Carat (C23) ABI + Lean 4 proofs + Rust spine/PyO3 + Gleam OTP supervision + Python compute co-processor + optional Metal/CUDA. Not yet in this tree |
 
 Level 2 can run a wheel. It is not a closed world. It is not bit-identical.
 
-## Direction
+## Direction (v1.0 / Level 4)
 
-Level 4 is the evolution being explored: one Nix store path in which ordinary Python, PyO3/Rust extensions, and Bend 2 components can coexist. The product would still be `nix run`. The pure-Python inner loop would stay available, and would stay the default for packages that need nothing else. Proof failures, where a Bend component is present, would fail the build. The same closure would serve a person and an agent.
+Pyra's Level 4 evolution retires the earlier Bend 2 sketch and expands the Nix closed-world gate into a **6-plane ML runtime** for asynchronous RLVR, synthetic kernel generation, and reproducible training/inference — while **preserving Level 3 (`templates.default` and `uv sync --locked`)** for pure-Python projects.
 
-Nothing in this section is implemented in this repository. Read it as a direction and a set of open questions.
+Nothing in this section is implemented in this repository yet. Read it as the reconciled target architecture before Milestone M0 begins.
 
-The shape under discussion is three layers, still one project:
+### Six planes, strict boundaries
 
-- **Control plane.** Orchestration, data, tracking, experiments, serving, tool interfaces. Ordinary Python, managed by uv, realized by uv2nix. This is what Level 3 already is.
-- **Kernel plane.** Two extension mechanisms, both built inside the Nix evaluation and installed into the same virtualenv. PyO3/maturin for memory-safe or ecosystem-shaped kernels (sampling, tokenizers, loaders, rust-numpy, small CUDA kernels). Bend 2 for components whose correctness properties are stated as laws and checked by the Bend compiler before the extension exists — shape-safe transforms, proved round-trips, tree-parallel reductions, policy components.
-- **The closed world as the runtime.** People and agents work inside `nix develop` or against the wrapped product, and call those kernels as ordinary Python functions.
+- **Plane 0 — Nix (Gate):** Unifies `flake.lock`, `uv.lock`, `Cargo.lock`, `lake-manifest.json`, `manifest.toml`, and `datum.lock` into per-plane cached derivations. Preserves `templates.default` (Level 3) alongside three compute closures: CPU (`default`), Apple Silicon local GPU (`aarch64-darwin.metal`), and Linux NVIDIA (`x86_64-linux.cuda`, sealed `DT_RUNPATH` + `addDriverRunpath`).
+- **Plane 1 — Carat C23 (Leaf / Physical ABI):** Consumes `carat` as a pinned flake input to verify zero-allocation shared-memory slot/ring descriptors and DLPack guards (`abi/pyra_*.{h,c}`) via Carat's Clang 23 extractor, Rust judge, CBMC 6.11 prover, and law mutation — plus a daemonized systems RLVR grading oracle.
+- **Plane 2 — Lean 4 (Unbounded Laws & Verifier):** Build-time proofs over arbitrary world size $N$ (sharding bijections, deadlock-free collective schedules, crash-invariant `RngTree`, built via `lenianiva/lean4-nix` + `lean4checker`) emitting static build-time tables, plus an isolated runtime formal RLVR verifier pool.
+- **Plane 3 — Rust (Star-Topology Spine):** `pyra-spine` owns persistent host POSIX shared memory across worker crashes (Linux `memfd_create` with THP fallback; Darwin `shm_open` + `SCM_RIGHTS`); `pyra-py` exposes zero-copy host DLPack (`kDLCPU` / `kDLCUDAHost`) via PyO3/maturin; `pyra-verifier` isolates untrusted Lean/Carat grading in separate OS processes.
+- **Plane 4 — Gleam / BEAM OTP (PID 1 Control Plane):** Built via `arnarg/nix-gleam` + `beamPackages.erlang` with **zero native NIFs**. Supervises `pyra-spine`, `pyra-verifier`, and per-GPU Python workers over framed 32-byte Unix domain socket doorbells, enforcing preemptive rollout timeouts and epoch fencing.
+- **Plane 5 — Python (`uv2nix` Compute Co-Processor):** Demoted from process orchestrator to GPU compute worker (`@pyra.*` SDK, PyTorch/JAX/MLX/Triton over zero-copy host DLPack).
 
-Packaging would stay on the current base: a flake using pyproject-nix, uv2nix, and pyproject-build-systems. Pure Python would keep the Level 3 path. A PyO3 package would declare the maturin build backend, bring a `Cargo.lock`, and be injected into the uv2nix set. A Bend component would ship `.bend` sources, `LAWS.bend`, and `PROOF.bend`; the derivation would run a pinned Bend compiler. CUDA would be an optional overlay. Default configurations would stay CPU-only.
+### Co-evolution milestones (with Carat)
 
-The dev shell would keep the peace treaty and, when asked, offer rustc, maturin, crane, and a pinned Bend binary.
+Pyra and Carat co-evolve vertically so `nix flake check` and `nix run` stay green at every step:
 
-Open questions:
+- **M0 (Nix-ify & Wire):** Nix-package Carat (LLVM 23, CBMC 6.11, `lib.buildDatum`) on Darwin + `x86_64-linux`, pull Carat into Pyra's flake, and verify a smoke Carat datum while keeping Level 3 and `uv sync --locked` green.
+- **M1 & M1.5 (Verified Spine, DLPack Pulse, & `carat-ffi`):** Land `abi/pyra_slot` + `abi/pyra_dlpack_guard`, cross-platform `pyra-spine` SHM, `pyra-py` (`crane` + `maturin` + `uv2nix`), zero-copy host `torch.Tensor` DLPack handoff, and generated safe Rust `carat-ffi` bindings.
+- **M2 (Gleam PID 1 & Crash Immunity):** Add `control/` OTP supervisor with zero NIFs and framed 32B doorbells; verify `SIGKILL` chaos recovery replays unpublished batches bit-identically.
+- **M3 (Lean 4 Gate & `pyra-verifier`):** Wire `specs/` build-time proofs (`lenianiva/lean4-nix`) and the isolated runtime Lean verifier pool (following a Lean version-alignment spike for `leo3`).
+- **M4a & M4b (Metal/CUDA Closures & RLVR):** Ship `aarch64-darwin.metal`, `x86_64-linux.cuda` (`DT_RUNPATH` verified in CI), `@pyra.*` SDK, two-speed Carat RLVR grading, and live multi-GPU Linux RLVR validation.
 
-- Should PyO3 packages be built with crane, for incremental Rust caching, or is a lighter Cargo lock import plus build-system overlays enough?
-- What is the bridge from Bend 2 into CPython: a maintained bend-python build, or a thin CFFI/PyO3 wrapper around Bend-generated C?
-- The intent is that an open or false proof stops the product. How should `LAWS.bend` and `PROOF.bend` be wired so that holds, and so the extension imports from the same interpreter as the pure Python?
-- How is the CUDA overlay selected so it stays opt-in, and so CPU and CUDA are each one closure rather than a leak between the two?
-- Agent grading today is flake eval, an import inside the declared env, `uv sync --locked`, and the same closure. When a project contains Bend components, that list would grow a proof check. What is the smallest CI addition that does that and stays quiet for pure-Python projects?
-- What should the reference template contain once any of this is real: one pure-Python control-plane example (this repo, now), one non-trivial PyO3 extension, one non-trivial Bend 2 component, and a documented CUDA recipe?
+The peace treaty, closed-world discipline, and Level 3 pure-Python path stay. Level 2 (`nix-ld` / `LD_LIBRARY_PATH`) stays a named escape hatch.
 
-The kinds of work this is aimed at: specialist-model fine-tuning and distillation where a kernel or an evaluation gate is proved; shape-safe data planes that hand arrays to PyTorch or JAX; policy or tool components with machine-checked behavior; a training or inference artifact any collaborator can `nix run`. Dense contiguous linear algebra stays in PyTorch or JAX. Maturin and a Bend bridge are the two extension paths being considered first. Other native build systems can join later through the same overlay mechanism. CPU and proofs are the part to get right first; Bend's GPU backends are a later question, wherever those backends themselves allow it.
-
-The peace treaty and the dual-lockfile model stay. Level 2 stays a named escape hatch.
-
-If you are cloning the template today, you are cloning Level 3.
+If you are cloning the template today, you are cloning **Level 3**.
 
 ## Init
 
@@ -147,7 +145,7 @@ A change is done when all of these pass:
 
 CI on `ubuntu-latest` runs `nix build` / `nix run` (Determinate Nix) and `uv sync --locked` (setup-uv). Green means both proofs held, not that one was skipped.
 
-A future Bend proof check belongs on this list only once a project contains Bend components. It is not part of grading today.
+Future Carat datum and Lean 4 proof checks join this grading list as milestones M0–M3 land; they are not part of Level 3 grading today.
 
 ## Names
 
