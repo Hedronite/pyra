@@ -2,7 +2,14 @@
   description = "Pyra (formerly python-gate): closed-world Python. Nix is the gate, uv owns the expression";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Pinned to the exact nixpkgs revision locked by Hedronite/carat (M0):
+    # carries llvmPackages_23 23.1.5 and cbmc 6.11.0.
+    nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
+    # Carat M0 flake (C dialect judge). Exact commit, never a branch or path.
+    carat = {
+      url = "github:Hedronite/carat/8af3c6c9c7ad0dded5b796a05f79179c1f9b78db";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
@@ -27,6 +34,7 @@
     {
       self,
       nixpkgs,
+      carat,
       pyproject-nix,
       uv2nix,
       pyproject-build-systems,

@@ -1,18 +1,39 @@
 {
   "nodes": {
+    "carat": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796638180,
+        "narHash": "sha256-C3v2wlMXQ8oiM3cFer4orOmLRNU+KAH3DBkNBCyJfew=",
+        "owner": "Hedronite",
+        "repo": "carat",
+        "rev": "8af3c6c9c7ad0dded5b796a05f79179c1f9b78db",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Hedronite",
+        "repo": "carat",
+        "rev": "8af3c6c9c7ad0dded5b796a05f79179c1f9b78db",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1788039129,
-        "narHash": "sha256-pa4Q0qErvCvzCaaUph7Sm37RhR4xvPrYI8Lgz6k85+A=",
+        "lastModified": 1796087880,
+        "narHash": "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "d2f67949798825fe853f7c5d0492b8bf016d3f88",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
-        "ref": "nixos-unstable",
         "repo": "nixpkgs",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
         "type": "github"
       }
     },
@@ -64,6 +85,7 @@
     },
     "root": {
       "inputs": {
+        "carat": "carat",
         "nixpkgs": "nixpkgs",
         "pyproject-build-systems": "pyproject-build-systems",
         "pyproject-nix": "pyproject-nix",
