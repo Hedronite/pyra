@@ -1,0 +1,11 @@
+{
+  "smoke.h": {
+    "FunctionDecl:law_smoke_slot_set_reads_back": "2067dfd49a4855f6",
+    "FunctionDecl:smoke_slot_get": "be4f9fae48da743f",
+    "FunctionDecl:smoke_slot_set": "de89b738f8cfa96b",
+    "FunctionDecl:smoke_slot_swap": "b545031e87291e48",
+    "RecordDecl:#0": "d6769f0988e34d34",
+    "StaticAssertDecl:evidence_floor": "d276105303ae13f3",
+    "TypedefDecl:smoke_slot": "413a84e34b605f6e"
+  }
+}
