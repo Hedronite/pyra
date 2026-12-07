@@ -181,6 +181,15 @@
           pyra-runs = pyraRuns;
           # Former check attribute. Same derivation as pyra-runs.
           python-gate-runs = pyraRuns;
+          # Carat smoke datum (M0 seam): datum diff, CBMC proof, static check,
+          # then a verified archive. Pure sandbox, zero network, zero Bun.
+          carat-smoke = carat.lib.${system}.buildDatum {
+            name = "smoke";
+            src = ./abi;
+            header = "smoke.h";
+            impl = "smoke.c";
+            lockfile = ./abi/datum.lock;
+          };
         }
       );
     };

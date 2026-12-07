@@ -12,6 +12,9 @@ jobs:
   nix:
     name: nix build + check + run
     runs-on: ubuntu-latest
+    # CBMC proofs and the uv2nix wheel set are the long legs; fail loudly
+    # rather than hang when the runner is slow.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: DeterminateSystems/determinate-nix-action@v3
@@ -20,7 +23,20 @@ jobs:
       - name: Build the closed world
         run: nix build --print-build-logs
       - name: Run flake checks
-        run: nix flake check --print-build-logs
+        run: nix flake check --print-build-logs --max-silent-time 600
+      - name: Build the carat smoke datum
+        run: nix build --print-build-logs .#checks.x86_64-linux.carat-smoke
+      - name: carat-smoke closure has no bun
+        run: |
+          out=$(nix path-info -r '.#checks.x86_64-linux.carat-smoke')
+          drv=$(nix path-info --derivation '.#checks.x86_64-linux.carat-smoke')
+          drvout=$(nix path-info -r "$drv")
+          if printf '%s\n%s\n' "$out" "$drvout" | grep -qiE '[-/]bun(-|$)'; then
+            echo "::error::bun is in the carat-smoke closure" >&2
+            printf '%s\n%s\n' "$out" "$drvout" | grep -iE '[-/]bun(-|$)' >&2
+            exit 1
+          fi
+          echo "carat-smoke output and derivation closures are bun-free"
       - name: Run the product (network-free)
         run: nix run .#
       - name: Import inside the declared env
