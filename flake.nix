@@ -85,6 +85,10 @@
             pname = "pyra-spine";
             version = "0.1.0";
             strictDeps = true;
+            # buildDepsOnly would otherwise run `cargo test --no-run`, which
+            # links the workspace and hits pyra-py's unresolved extension
+            # symbols. Its tests are the Python ones.
+            doCheck = false;
             nativeBuildInputs = [ pkgs.pkg-config ];
             PYRA_SLOT_LIB_DIR = "${datums.carat-pyra-slot}/lib";
             PYRA_DLPACK_GUARD_LIB_DIR = "${datums.carat-pyra-dlpack-guard}/lib";
@@ -123,7 +127,16 @@
           };
         in
         {
-          pyra-spine = craneLib.buildPackage (commonArgs // { inherit cargoArtifacts; });
+          # Scoped to the Rust crate: pyra-py is a cdylib whose extension
+          # symbols are resolved by the Python interpreter at import time, so it
+          # is packaged by maturin instead (see pyra-py below).
+          pyra-spine = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoBuildExtraArgs = "-p pyra-spine";
+            }
+          );
           # The bridge is exercised from Python (checks.pyra-dlpack-torch); a
           # cargo test binary cannot link an extension module, so the Rust test
           # run is scoped to the spine crate itself.
