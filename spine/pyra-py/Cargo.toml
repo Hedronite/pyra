@@ -1,0 +1,15 @@
+[package]
+name = "pyra-py"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Python bridge for Pyra's shared-memory spine: zero-copy DLPack over an mmap'd arena"
+
+[lib]
+name = "pyra_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyra-spine = { path = "../pyra-spine" }
+libc = "0.2"
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"] }
