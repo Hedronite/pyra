@@ -24,19 +24,26 @@ jobs:
         run: nix build --print-build-logs
       - name: Run flake checks
         run: nix flake check --print-build-logs --max-silent-time 600
-      - name: Build the carat smoke datum
-        run: nix build --print-build-logs .#checks.x86_64-linux.carat-smoke
-      - name: carat-smoke closure has no bun
+      - name: Build the carat datums
         run: |
-          out=$(nix path-info -r '.#checks.x86_64-linux.carat-smoke')
-          drv=$(nix path-info --derivation '.#checks.x86_64-linux.carat-smoke')
-          drvout=$(nix path-info -r "$drv")
-          if printf '%s\n%s\n' "$out" "$drvout" | grep -qiE '[-/]bun(-|$)'; then
-            echo "::error::bun is in the carat-smoke closure" >&2
-            printf '%s\n%s\n' "$out" "$drvout" | grep -iE '[-/]bun(-|$)' >&2
-            exit 1
-          fi
-          echo "carat-smoke output and derivation closures are bun-free"
+          for datum in carat-smoke carat-pyra-slot carat-pyra-dlpack-guard; do
+            nix build --print-build-logs ".#checks.x86_64-linux.$datum"
+          done
+      - name: carat datum closures have no bun
+        run: |
+          bun_pat='[-/]bun(-|$)'
+          for datum in carat-smoke carat-pyra-slot carat-pyra-dlpack-guard; do
+            check=".#checks.x86_64-linux.$datum"
+            out=$(nix path-info -r "$check")
+            drv=$(nix path-info --derivation "$check")
+            drvout=$(nix path-info -r "$drv")
+            if printf '%s\n%s\n' "$out" "$drvout" | grep -qiE "$bun_pat"; then
+              echo "::error::bun is in the $datum closure" >&2
+              printf '%s\n%s\n' "$out" "$drvout" | grep -iE "$bun_pat" >&2
+              exit 1
+            fi
+            echo "$datum output and derivation closures are bun-free"
+          done
       - name: Run the product (network-free)
         run: nix run .#
       - name: Import inside the declared env

@@ -7,7 +7,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     # Carat M0 flake (C dialect judge). Exact commit, never a branch or path.
     carat = {
-      url = "github:Hedronite/carat/8af3c6c9c7ad0dded5b796a05f79179c1f9b78db";
+      url = "github:Hedronite/carat/c8d47a6c4f8b0bcda64e1ebc912e0b0f90512dcd";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
@@ -42,6 +42,32 @@
     }:
     let
       inherit (nixpkgs) lib;
+      # The Carat datums this tree proves. Each one is a pure Nix build: datum
+      # diff, CBMC proof, static check, then a verified static archive under
+      # $out/lib. Exported as packages so the Rust spine can link them.
+      datumPackages = forAllSystems (system: {
+        carat-smoke = carat.lib.${system}.buildDatum {
+          name = "smoke";
+          src = ./abi;
+          header = "smoke.h";
+          impl = "smoke.c";
+          lockfile = ./abi/datum.lock;
+        };
+        carat-pyra-slot = carat.lib.${system}.buildDatum {
+          name = "pyra_slot";
+          src = ./abi;
+          header = "pyra_slot.h";
+          impl = "pyra_slot.c";
+          lockfile = ./abi/datum.lock;
+        };
+        carat-pyra-dlpack-guard = carat.lib.${system}.buildDatum {
+          name = "pyra_dlpack_guard";
+          src = ./abi;
+          header = "pyra_dlpack_guard.h";
+          impl = "pyra_dlpack_guard.c";
+          lockfile = ./abi/datum.lock;
+        };
+      });
 
       # nixos-unstable (26.11+) dropped x86_64-darwin. Intel Macs: stay on
       # `uv sync` (Level 1) or pin nixpkgs-26.05-darwin.
@@ -119,6 +145,7 @@
             package = pythonSet.${projectName};
           };
         }
+        // datumPackages.${system}
       );
 
       apps = forAllSystems (system: {
@@ -181,15 +208,9 @@
           pyra-runs = pyraRuns;
           # Former check attribute. Same derivation as pyra-runs.
           python-gate-runs = pyraRuns;
-          # Carat smoke datum (M0 seam): datum diff, CBMC proof, static check,
-          # then a verified archive. Pure sandbox, zero network, zero Bun.
-          carat-smoke = carat.lib.${system}.buildDatum {
-            name = "smoke";
-            src = ./abi;
-            header = "smoke.h";
-            impl = "smoke.c";
-            lockfile = ./abi/datum.lock;
-          };
+          # Carat datums: datum diff, CBMC proof, static check, then a verified
+          # archive. Pure sandbox, zero network, zero Bun.
+          inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard;
         }
       );
     };
