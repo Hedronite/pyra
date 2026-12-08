@@ -85,15 +85,14 @@
             pname = "pyra-spine";
             version = "0.1.0";
             strictDeps = true;
-            # buildDepsOnly would otherwise run `cargo test --no-run`, which
-            # links the workspace and hits pyra-py's unresolved extension
-            # symbols. Its tests are the Python ones.
-            doCheck = false;
             nativeBuildInputs = [ pkgs.pkg-config ];
             PYRA_SLOT_LIB_DIR = "${datums.carat-pyra-slot}/lib";
             PYRA_DLPACK_GUARD_LIB_DIR = "${datums.carat-pyra-dlpack-guard}/lib";
           };
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          # `buildDepsOnly` runs `cargo test --no-run`, which links the whole
+          # workspace and hits pyra-py's unresolved extension symbols. Prebuild
+          # the dependencies only, and let the real test run below do the work.
+          cargoArtifacts = craneLib.buildDepsOnly (commonArgs // { doCheck = false; });
           pyraNativeWheel = craneLib.mkCargoDerivation (
             commonArgs
             // {
@@ -110,6 +109,8 @@
               '';
               doNotPostBuildInstallCargoBinaries = true;
               doNotLinkInheritedArtifacts = true;
+              # maturin drives cargo; there is no separate cargo phase to check.
+              doCheck = false;
             }
           );
           # The wheel, unpacked into the layout a Python environment expects.
@@ -135,6 +136,11 @@
             // {
               inherit cargoArtifacts;
               cargoBuildExtraArgs = "-p pyra-spine";
+              # The package is an artifact, not a gate: its tests run in
+              # checks.pyra-spine-test, which is scoped and does run them.
+              # Without this, buildPackage would `cargo test` the whole
+              # workspace and fail to link pyra-py.
+              doCheck = false;
             }
           );
           # The bridge is exercised from Python (checks.pyra-dlpack-torch); a
@@ -145,6 +151,11 @@
             // {
               inherit cargoArtifacts;
               cargoTestExtraArgs = "-p pyra-spine";
+              # Explicit, because `commonArgs` is shared: the test run is a
+              # check, and a check that quietly skips is worse than no check.
+              doCheck = true;
+              # A check does not produce artifacts for anyone to reuse.
+              doInstallCargoArtifacts = false;
             }
           );
           inherit pyraNativeWheel pyraNative;
