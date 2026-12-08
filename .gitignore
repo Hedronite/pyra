@@ -8,3 +8,6 @@ __pycache__/
 dist/
 build/
 .python-version
+
+# Rust build output from the spine.
+target/
