@@ -10,6 +10,8 @@
       url = "github:Hedronite/carat/c8d47a6c4f8b0bcda64e1ebc912e0b0f90512dcd";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Rust packaging for the shared-memory spine.
+    crane.url = "github:ipetkov/crane";
 
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
@@ -35,6 +37,7 @@
       self,
       nixpkgs,
       carat,
+      crane,
       pyproject-nix,
       uv2nix,
       pyproject-build-systems,
@@ -68,6 +71,31 @@
           lockfile = ./abi/datum.lock;
         };
       });
+      # The Rust spine links the two Carat archives by name, so the build
+      # script is handed their directories rather than their paths.
+      rustPackages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          craneLib = crane.mkLib pkgs;
+          datums = datumPackages.${system};
+          commonArgs = {
+            src = craneLib.cleanCargoSource ./.;
+            cargoLock = ./Cargo.lock;
+            pname = "pyra-spine";
+            version = "0.1.0";
+            strictDeps = true;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            PYRA_SLOT_LIB_DIR = "${datums.carat-pyra-slot}/lib";
+            PYRA_DLPACK_GUARD_LIB_DIR = "${datums.carat-pyra-dlpack-guard}/lib";
+          };
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        in
+        {
+          pyra-spine = craneLib.buildPackage (commonArgs // { inherit cargoArtifacts; });
+          pyra-spine-test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+        }
+      );
 
       # nixos-unstable (26.11+) dropped x86_64-darwin. Intel Macs: stay on
       # `uv sync` (Level 1) or pin nixpkgs-26.05-darwin.
@@ -146,6 +174,9 @@
           };
         }
         // datumPackages.${system}
+        // {
+          inherit (rustPackages.${system}) pyra-spine;
+        }
       );
 
       apps = forAllSystems (system: {
@@ -211,6 +242,7 @@
           # Carat datums: datum diff, CBMC proof, static check, then a verified
           # archive. Pure sandbox, zero network, zero Bun.
           inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard;
+          inherit (rustPackages.${system}) pyra-spine-test;
         }
       );
     };

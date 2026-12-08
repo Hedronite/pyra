@@ -1,0 +1,11 @@
+[package]
+name = "pyra-spine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pyra's shared-memory spine: a cross-process, zero-copy tensor arena over Carat-proven ABI datums"
+
+[dependencies]
+# Lean on purpose: the arena needs the libc bindings and nothing else. The
+# Carat datums arrive as static archives, not as a crate.
+libc = "0.2"
