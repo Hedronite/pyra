@@ -90,10 +90,77 @@
             PYRA_DLPACK_GUARD_LIB_DIR = "${datums.carat-pyra-dlpack-guard}/lib";
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+          pyraNativeWheel = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pname = "pyra-native-wheel";
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
+                pkgs.maturin
+                pkgs.python3
+              ];
+              buildPhaseCargoCommand = "maturin build --release --offline --locked --manifest-path spine/pyra-py/Cargo.toml --out dist";
+              installPhaseCommand = ''
+                mkdir -p $out
+                cp dist/*.whl $out/
+              '';
+              doNotPostBuildInstallCargoBinaries = true;
+              doNotLinkInheritedArtifacts = true;
+            }
+          );
+          # The wheel, unpacked into the layout a Python environment expects.
+          # This is the package a python set points at, so the module is found
+          # the same way any other installed distribution would be.
+          pyraNative = pkgs.stdenv.mkDerivation {
+            pname = "pyra-native";
+            version = "0.1.0";
+            dontUnpack = true;
+            nativeBuildInputs = [ pkgs.unzip ];
+            installPhase = ''
+              mkdir -p $out/${pkgs.python3.sitePackages}
+              unzip -q ${pyraNativeWheel}/pyra_native-*.whl -d $out/${pkgs.python3.sitePackages}
+            '';
+          };
         in
         {
           pyra-spine = craneLib.buildPackage (commonArgs // { inherit cargoArtifacts; });
-          pyra-spine-test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+          # The bridge is exercised from Python (checks.pyra-dlpack-torch); a
+          # cargo test binary cannot link an extension module, so the Rust test
+          # run is scoped to the spine crate itself.
+          pyra-spine-test = craneLib.cargoTest (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoTestExtraArgs = "-p pyra-spine";
+            }
+          );
+          inherit pyraNativeWheel pyraNative;
+          pyra-py = pyraNativeWheel;
+          pyra-native = pyraNative;
+          pyra-dlpack-torch = pkgs.stdenv.mkDerivation {
+            pname = "pyra-dlpack-torch";
+            version = "0.1.0";
+            dontUnpack = true;
+            nativeBuildInputs = [
+              (pkgs.python3.withPackages (ps: [
+                ps.torch
+                ps.pytest
+                ps.numpy
+              ]))
+            ];
+            # The wheel is not in nixpkgs, so point the interpreter at it the
+            # same way an installed distribution would be found.
+            PYTHONPATH = "${pyraNative}/${pkgs.python3.sitePackages}";
+            buildPhase = ''
+              runHook preBuild
+              python -m pytest -q -p no:cacheprovider ${./tests/test_dlpack_torch.py}
+              runHook postBuild
+            '';
+            installPhase = ''
+              mkdir -p $out
+              touch $out/pass
+            '';
+          };
         }
       );
 
@@ -132,6 +199,12 @@
             lib.composeManyExtensions [
               pyproject-build-systems.overlays.wheel
               overlay
+              # The native bridge is built from Rust, not from uv.lock, so it
+              # joins the set here. pyproject.toml and uv.lock stay untouched:
+              # `uv sync --locked` still describes exactly the pure-Python tree.
+              (final: prev: {
+                pyra-native = rustPackages.${system}.pyra-native;
+              })
             ]
           )
       );
@@ -169,13 +242,15 @@
         {
           # mkVirtualEnv builds the world; mkApplication locks the door.
           default = mkApplication {
-            venv = pythonSet.mkVirtualEnv "${projectName}-env" workspace.deps.default;
+            venv = pythonSet.mkVirtualEnv "${projectName}-env" (
+              workspace.deps.default // { pyra-native = [ ]; }
+            );
             package = pythonSet.${projectName};
           };
         }
         // datumPackages.${system}
         // {
-          inherit (rustPackages.${system}) pyra-spine;
+          inherit (rustPackages.${system}) pyra-spine pyra-py pyra-native;
         }
       );
 
@@ -198,7 +273,9 @@
           pythonSet = pythonSets.${system}.overrideScope (
             workspace.mkEditablePyprojectOverlay { root = "$REPO_ROOT"; }
           );
-          virtualenv = pythonSet.mkVirtualEnv "${projectName}-dev-env" workspace.deps.all;
+          virtualenv = pythonSet.mkVirtualEnv "${projectName}-dev-env" (
+            workspace.deps.all // { pyra-native = [ ]; }
+          );
         in
         {
           default = pkgs.mkShell {
@@ -242,7 +319,7 @@
           # Carat datums: datum diff, CBMC proof, static check, then a verified
           # archive. Pure sandbox, zero network, zero Bun.
           inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard;
-          inherit (rustPackages.${system}) pyra-spine-test;
+          inherit (rustPackages.${system}) pyra-spine-test pyra-dlpack-torch;
         }
       );
     };

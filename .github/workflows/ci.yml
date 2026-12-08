@@ -49,7 +49,7 @@ jobs:
       - name: Import inside the declared env
         run: |
           nix develop --command python -c \
-            "import pyra, python_gate, rich; print(pyra.greet()); assert python_gate.square(12) == pyra.square(12) == 144"
+            "import pyra, python_gate, rich, pyra_native; print(pyra.greet()); assert python_gate.square(12) == pyra.square(12) == 144; print(pyra_native.VERSION)"
 
   uv:
     name: uv sync --locked
