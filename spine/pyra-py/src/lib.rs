@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyra_spine::{ffi as carat, fdpass, LeaseSpec, ShmArena, SlotSnapshot};
+use pyra_spine::{fdpass, LeaseSpec, ShmArena, SlotSnapshot};
 
 use dlpack::{DlDataType, DlDevice};
 
