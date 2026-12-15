@@ -103,38 +103,6 @@ impl fmt::Display for PublishError {
 
 impl std::error::Error for PublishError {}
 
-/// The slot table, as a typed view over the first `SLOT_TABLE_BYTES`.
-#[derive(Clone, Copy)]
-pub struct SlotTable<'a> {
-    base: *mut PyraSlot,
-    len: usize,
-    _marker: std::marker::PhantomData<&'a mut [PyraSlot]>,
-}
-
-impl<'a> SlotTable<'a> {
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The slot at `index`, or `None` past the end of the table.
-    pub fn get(&self, index: usize) -> Option<&'a mut PyraSlot> {
-        if index >= self.len {
-            return None;
-        }
-        // SAFETY: `index` is in range, so the pointer is inside the mapping,
-        // and the mapping outlives the borrow tied to `'a`.
-        Some(unsafe { &mut *self.base.add(index) })
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &'a mut PyraSlot> + '_ {
-        (0..self.len).map(move |i| unsafe { &mut *self.base.add(i) })
-    }
-}
-
 /// An arena mapping.
 pub struct ShmArena {
     fd: OwnedFd,
@@ -201,14 +169,6 @@ impl ShmArena {
         self.capacity - DATA_OFFSET
     }
 
-    pub fn slots(&self) -> SlotTable<'_> {
-        SlotTable {
-            base: self.base.cast(),
-            len: SLOT_COUNT,
-            _marker: std::marker::PhantomData,
-        }
-    }
-
     fn slot_ptr(&self, index: usize) -> Option<*mut PyraSlot> {
         if index >= SLOT_COUNT {
             return None;
@@ -221,7 +181,7 @@ impl ShmArena {
     pub fn reset_slot(&self, index: usize) -> Result<(), PublishError> {
         let slot = self.slot_ptr(index).ok_or(PublishError::NoSuchSlot)?;
         // SAFETY: `slot` is inside the mapping and 64-byte aligned.
-        unsafe { ffi::pyra_slot_init(slot) };
+        unsafe { ffi::pyra_slot::raw::pyra_slot_init(slot) };
         Ok(())
     }
 
@@ -252,7 +212,8 @@ impl ShmArena {
     /// Read a slot once, with the epoch checked either side of the read.
     pub fn snapshot(&self, index: usize) -> Option<SlotSnapshot> {
         let slot = self.slot_ptr(index)?;
-        ffi::snapshot(slot)
+        // SAFETY: `slot` is inside the live mapping and 64-byte aligned.
+        unsafe { ffi::snapshot(slot) }
     }
 
     /// Publish through both datums: the DLPack guard decides the descriptor is
@@ -272,8 +233,7 @@ impl ShmArena {
             shape: spec.shape,
             stride_bytes: strides,
         };
-        // SAFETY: a pure predicate over a value.
-        if !unsafe { ffi::pyra_dlpack_guard_accepts(span) } {
+        if !ffi::pyra_dlpack_guard_accepts(span) {
             return Err(PublishError::RefusedByGuard);
         }
         let lease = SlotLease {
@@ -293,7 +253,7 @@ impl ShmArena {
     pub fn publish_lease(&self, index: usize, lease: SlotLease) -> Result<(), PublishError> {
         let slot = self.slot_ptr(index).ok_or(PublishError::NoSuchSlot)?;
         // SAFETY: `slot` is inside the mapping.
-        if unsafe { ffi::pyra_slot_publish(slot, lease) } {
+        if unsafe { ffi::pyra_slot::raw::pyra_slot_publish(slot, lease) } {
             Ok(())
         } else {
             Err(PublishError::RefusedByCarat)
@@ -322,8 +282,7 @@ impl ShmArena {
     /// True when the guard accepts the descriptor for slot `index`.
     pub fn accepted(&self, index: usize) -> Option<bool> {
         let span = self.dlpack(index)?;
-        // SAFETY: a pure predicate over a value.
-        Some(unsafe { ffi::pyra_dlpack_guard_accepts(span) })
+        Some(ffi::pyra_dlpack_guard_accepts(span))
     }
 }
 

@@ -128,12 +128,10 @@ fn the_guard_refuses_a_non_host_device() {
     span.arena_capacity = arena.capacity() as u64;
     span.shape[0] = 4;
     span.stride_bytes[0] = 4;
-    // SAFETY: the guard is a pure predicate over the value.
-    assert!(!unsafe { ffi::pyra_dlpack_guard_accepts(span) });
+    assert!(!ffi::pyra_dlpack_guard_accepts(span));
     // The same descriptor on a host device is accepted.
     span.device_type = pyra_spine::KDLC_CPU;
-    // SAFETY: as above.
-    assert!(unsafe { ffi::pyra_dlpack_guard_accepts(span) });
+    assert!(ffi::pyra_dlpack_guard_accepts(span));
 }
 
 #[test]
@@ -253,4 +251,37 @@ fn consecutive_publishes_are_distinguishable() {
     assert!(same_publish(&now, &second));
     assert_eq!(now.shape[0], 3);
     assert_eq!(now.byte_len, 12);
+}
+
+#[test]
+fn a_stack_owned_slot_publishes_through_the_safe_wrappers() {
+    // An exclusively owned slot on the stack needs no `unsafe`: the generated
+    // safe wrappers borrow it mutably for init/publish and shared for reads.
+    let mut slot = ffi::pyra_slot::pyra_slot_t::zeroed();
+    ffi::pyra_slot::pyra_slot_init(&mut slot);
+    assert_eq!(
+        ffi::pyra_slot::pyra_slot_state(&slot),
+        u32::from(ffi::PYRA_SLOT_EMPTY)
+    );
+    assert_eq!(ffi::pyra_slot::pyra_slot_epoch(&slot), 0);
+
+    let lease = ffi::SlotLease {
+        arena_offset: pyra_spine::DATA_OFFSET as u64,
+        byte_len: 32,
+        arena_capacity: ARENA as u64,
+        ndim: 1,
+        dtype_bytes: 4,
+        shape: [8, 0, 0, 0, 0, 0, 0, 0],
+    };
+    assert!(ffi::pyra_slot::pyra_slot_publish(&mut slot, lease));
+    assert_eq!(ffi::pyra_slot::pyra_slot_epoch(&slot), 1);
+    assert_eq!(
+        ffi::pyra_slot::pyra_slot_state(&slot),
+        u32::from(ffi::PYRA_SLOT_PUBLISHED)
+    );
+    assert_eq!(
+        ffi::pyra_slot::pyra_slot_arena_offset(&slot),
+        pyra_spine::DATA_OFFSET as u64
+    );
+    assert_eq!(ffi::pyra_slot::pyra_slot_byte_len(&slot), 32);
 }

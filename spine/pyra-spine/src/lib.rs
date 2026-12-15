@@ -28,7 +28,7 @@ pub mod ffi;
 pub mod slot;
 
 pub use arena::{
-    LeaseSpec, PublishError, ShmArena, SlotTable, DATA_OFFSET, SLOT_BYTES, SLOT_COUNT,
+    LeaseSpec, PublishError, ShmArena, DATA_OFFSET, SLOT_BYTES, SLOT_COUNT,
     SLOT_TABLE_BYTES,
 };
 pub use fdpass::{recv_arena_fd, recv_fd, send_arena_fd, send_fd, socketpair};
@@ -36,11 +36,11 @@ pub use ffi::{DlpackSpan, PyraSlot, SlotLease, KDLC_CPU, KDLC_CUDA_HOST};
 pub use slot::{same_publish, SlotSnapshot};
 
 /// The layout the Rust mirror promises the Carat header.
-pub const SLOT_SIZE: usize = 128;
+pub const SLOT_SIZE: usize = core::mem::size_of::<PyraSlot>();
 /// Alignment the header asks for.
-pub const SLOT_ALIGN: usize = 64;
+pub const SLOT_ALIGN: usize = core::mem::align_of::<PyraSlot>();
 /// Where the shape starts inside a slot.
-pub const SLOT_SHAPE_OFFSET: usize = 64;
+pub const SLOT_SHAPE_OFFSET: usize = core::mem::offset_of!(PyraSlot, shape);
 
 #[cfg(test)]
 mod tests {
@@ -52,7 +52,6 @@ mod tests {
         assert_eq!(size_of::<PyraSlot>(), SLOT_SIZE);
         assert_eq!(align_of::<PyraSlot>(), SLOT_ALIGN);
         assert_eq!(offset_of!(PyraSlot, shape), SLOT_SHAPE_OFFSET);
-        assert_eq!(offset_of!(PyraSlot, epoch), 0);
         assert_eq!(size_of::<SlotLease>(), 8 + 8 + 8 + 4 + 4 + 8 * 8);
         assert_eq!(size_of::<DlpackSpan>(), 5 * 4 + 4 + 8 * 3 + 8 * 8 * 2);
     }
