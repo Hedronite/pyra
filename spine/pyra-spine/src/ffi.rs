@@ -1,93 +1,39 @@
-//! Hand-written bindings to the Carat-proven C ABI.
+//! Generated bindings to the Carat-proven C ABI.
 //!
-//! M1 keeps this file small enough to audit by eye; M1.5 replaces it with
-//! `carat emit-rust`. Every type here mirrors abi/pyra_slot.h and
-//! abi/pyra_dlpack_guard.h field for field, and the layout tests in this crate
-//! fail the build if the mirror drifts.
+//! The bindings are emitted by `carat emit-rust` into each datum bundle and
+//! staged into `$OUT_DIR` by `build.rs`. The datum hashes are pinned at compile
+//! time, so a header or lockfile drift fails the build before linking.
 
 use crate::slot::SlotSnapshot;
 
-pub const PYRA_SLOT_MAX_NDIM: usize = 8;
-pub const PYRA_DLPACK_MAX_NDIM: usize = 8;
-
-/// pyra_slot.h: PYRA_SLOT_EMPTY / PYRA_SLOT_PUBLISHED.
-pub const PYRA_SLOT_EMPTY: u8 = 0;
-pub const PYRA_SLOT_PUBLISHED: u8 = 1;
-
-/// pyra_dlpack_guard.h: the two device types a host arena accepts.
-pub const KDLC_CPU: i32 = 1;
-pub const KDLC_CUDA_HOST: i32 = 3;
-
-/// pyra_slot.h: `slot_lease`, passed by value.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SlotLease {
-    pub arena_offset: u64,
-    pub byte_len: u64,
-    pub arena_capacity: u64,
-    pub ndim: u32,
-    pub dtype_bytes: u32,
-    pub shape: [i64; PYRA_SLOT_MAX_NDIM],
+pub mod pyra_slot {
+    include!(concat!(env!("OUT_DIR"), "/pyra_slot.rs"));
+}
+pub mod pyra_dlpack_guard {
+    include!(concat!(env!("OUT_DIR"), "/pyra_dlpack_guard.rs"));
 }
 
-/// pyra_slot.h: `pyra_slot_t`, two cache lines with the shape in the second.
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
-pub struct PyraSlot {
-    pub epoch: u64,
-    pub arena_offset: u64,
-    pub byte_len: u64,
-    pub ndim: u8,
-    pub dtype_bytes: u8,
-    pub state: u8,
-    pub device_id: u8,
-    pub pad: [u8; 36],
-    pub shape: [i64; PYRA_SLOT_MAX_NDIM],
-}
+const _: () = pyra_slot::assert_datum_hash("fc1f637f54a14ba2");
+const _: () = pyra_dlpack_guard::assert_datum_hash("486a7a4a7f854267");
 
-impl Default for PyraSlot {
-    fn default() -> Self {
-        Self {
-            epoch: 0,
-            arena_offset: 0,
-            byte_len: 0,
-            ndim: 0,
-            dtype_bytes: 0,
-            state: PYRA_SLOT_EMPTY,
-            device_id: 0,
-            pad: [0; 36],
-            shape: [0; PYRA_SLOT_MAX_NDIM],
-        }
-    }
-}
-
-/// pyra_dlpack_guard.h: `dlpack_span`, passed by value.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DlpackSpan {
-    pub device_type: i32,
-    pub device_id: i32,
-    pub ndim: i32,
-    pub dtype_bits: i32,
-    pub lanes: i32,
-    pub byte_offset: u64,
-    pub byte_len: u64,
-    pub arena_capacity: u64,
-    pub shape: [i64; PYRA_DLPACK_MAX_NDIM],
-    pub stride_bytes: [i64; PYRA_DLPACK_MAX_NDIM],
-}
-
-extern "C" {
-    pub fn pyra_slot_init(s: *mut PyraSlot);
-    pub fn pyra_slot_epoch(s: *const PyraSlot) -> u64;
-    pub fn pyra_slot_arena_offset(s: *const PyraSlot) -> u64;
-    pub fn pyra_slot_byte_len(s: *const PyraSlot) -> u64;
-    pub fn pyra_slot_state(s: *const PyraSlot) -> u32;
-    pub fn pyra_slot_publish(s: *mut PyraSlot, d: SlotLease) -> bool;
-    pub fn pyra_dlpack_guard_accepts(d: DlpackSpan) -> bool;
-}
+pub type PyraSlot = pyra_slot::pyra_slot_t;
+pub type SlotLease = pyra_slot::slot_lease;
+pub type DlpackSpan = pyra_dlpack_guard::dlpack_span;
+pub use pyra_dlpack_guard::pyra_dlpack_guard_accepts;
+pub const PYRA_SLOT_MAX_NDIM: usize = pyra_slot::PYRA_SLOT_MAX_NDIM as usize;
+pub const PYRA_DLPACK_MAX_NDIM: usize = pyra_dlpack_guard::PYRA_DLPACK_MAX_NDIM as usize;
+pub const PYRA_SLOT_EMPTY: u8 = pyra_slot::PYRA_SLOT_EMPTY as u8;
+pub const PYRA_SLOT_PUBLISHED: u8 = pyra_slot::PYRA_SLOT_PUBLISHED as u8;
+pub const KDLC_CPU: i32 = pyra_dlpack_guard::PYRA_DLPACK_KDLC_CPU as i32;
+pub const KDLC_CUDA_HOST: i32 = pyra_dlpack_guard::PYRA_DLPACK_KDLC_CUDA_HOST as i32;
 
 /// Read a slot with the epoch checked either side of the descriptor read.
+///
+/// # Safety
+///
+/// `slot` must point at a live `pyra_slot_t` (non-null and aligned) that stays
+/// mapped for the duration of the call. The pointer may alias concurrent
+/// shared-memory writers: every access goes through the generated raw ABI.
 ///
 /// # What this guarantees
 ///
@@ -108,15 +54,15 @@ extern "C" {
 /// Callers that must never see a mixed descriptor have to treat a publish as a
 /// quiescence point: publish, then signal, then read. M2's ring doorbell is
 /// that signal.
-pub fn snapshot(slot: *const PyraSlot) -> Option<SlotSnapshot> {
-    // SAFETY: `slot` points at a `pyra_slot_t` inside a live mapping.
+pub unsafe fn snapshot(slot: *const PyraSlot) -> Option<SlotSnapshot> {
+    // SAFETY: the caller guarantees `slot` points at a live `pyra_slot_t`.
     unsafe {
-        let before = pyra_slot_epoch(slot);
-        if pyra_slot_state(slot) != u32::from(PYRA_SLOT_PUBLISHED) {
+        let before = pyra_slot::raw::pyra_slot_epoch(slot);
+        if pyra_slot::raw::pyra_slot_state(slot) != u32::from(PYRA_SLOT_PUBLISHED) {
             return None;
         }
         let fields = read_fields(slot);
-        let epoch = pyra_slot_epoch(slot);
+        let epoch = pyra_slot::raw::pyra_slot_epoch(slot);
         if before != epoch {
             return None;
         }
@@ -146,11 +92,14 @@ struct Fields {
 /// # Safety
 /// `slot` must point at a live `pyra_slot_t`.
 unsafe fn read_fields(slot: *const PyraSlot) -> Fields {
-    Fields {
-        arena_offset: pyra_slot_arena_offset(slot),
-        byte_len: pyra_slot_byte_len(slot),
-        ndim: u32::from((*slot).ndim),
-        dtype_bytes: u32::from((*slot).dtype_bytes),
-        shape: (*slot).shape,
+    // SAFETY: the caller guarantees `slot` points at a live `pyra_slot_t`.
+    unsafe {
+        Fields {
+            arena_offset: pyra_slot::raw::pyra_slot_arena_offset(slot),
+            byte_len: pyra_slot::raw::pyra_slot_byte_len(slot),
+            ndim: u32::from((*slot).ndim),
+            dtype_bytes: u32::from((*slot).dtype_bytes),
+            shape: (*slot).shape,
+        }
     }
 }
