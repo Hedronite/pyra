@@ -5,9 +5,9 @@
     # Pinned to the exact nixpkgs revision locked by Hedronite/carat (M0):
     # carries llvmPackages_23 23.1.5 and cbmc 6.11.0.
     nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
-    # Carat M0 flake (C dialect judge). Exact commit, never a branch or path.
+    # Carat M1.5 flake (C dialect judge). Exact commit, never a branch or path.
     carat = {
-      url = "github:Hedronite/carat/c8d47a6c4f8b0bcda64e1ebc912e0b0f90512dcd";
+      url = "github:Hedronite/carat/e9bd42126d85a78024d62f0caa050054aa6e24d1";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Rust packaging for the shared-memory spine.
@@ -72,7 +72,8 @@
         };
       });
       # The Rust spine links the two Carat archives by name, so the build
-      # script is handed their directories rather than their paths.
+      # script is handed their datum bundle directories (containing `lib/` and
+      # `share/carat/<name>.rs`) rather than individual paths.
       rustPackages = forAllSystems (
         system:
         let
@@ -86,8 +87,13 @@
             version = "0.1.0";
             strictDeps = true;
             nativeBuildInputs = [ pkgs.pkg-config ];
-            PYRA_SLOT_LIB_DIR = "${datums.carat-pyra-slot}/lib";
-            PYRA_DLPACK_GUARD_LIB_DIR = "${datums.carat-pyra-dlpack-guard}/lib";
+          };
+          # Datum bundle directories are passed only to derivations that compile
+          # or link the spine, never to `buildDepsOnly`, so datum edits do not
+          # invalidate the Cargo dependency cache.
+          datumEnv = {
+            PYRA_SLOT_DATUM_DIR = "${datums.carat-pyra-slot}";
+            PYRA_DLPACK_GUARD_DATUM_DIR = "${datums.carat-pyra-dlpack-guard}";
           };
           # `buildDepsOnly` runs `cargo test --no-run`, which links the whole
           # workspace and hits pyra-py's unresolved extension symbols. Prebuild
@@ -95,6 +101,7 @@
           cargoArtifacts = craneLib.buildDepsOnly (commonArgs // { doCheck = false; });
           pyraNativeWheel = craneLib.mkCargoDerivation (
             commonArgs
+            // datumEnv
             // {
               inherit cargoArtifacts;
               pname = "pyra-native-wheel";
@@ -133,6 +140,7 @@
           # is packaged by maturin instead (see pyra-py below).
           pyra-spine = craneLib.buildPackage (
             commonArgs
+            // datumEnv
             // {
               inherit cargoArtifacts;
               cargoBuildExtraArgs = "-p pyra-spine";
@@ -148,6 +156,7 @@
           # run is scoped to the spine crate itself.
           pyra-spine-test = craneLib.cargoTest (
             commonArgs
+            // datumEnv
             // {
               inherit cargoArtifacts;
               cargoTestExtraArgs = "-p pyra-spine";
