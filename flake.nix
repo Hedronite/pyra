@@ -483,13 +483,18 @@ ref_digest = ref_sum["digest_hex"]
 assert ref_digest == expected_digest(6), (ref_digest, expected_digest(6))
 
 # Live SIGKILL chaos run (6 batches, kill worker paused at cursor 3).
+# Deterministic handshake: --fenced-file holds worker #2 respawn until
+# stale epoch-1 rejection is verified, then --release-file lets it finish.
 worker_pid_file = os.path.join(TMP, "worker.pid")
 spine_pid_file = os.path.join(TMP, "spine.pid")
+fenced_file = os.path.join(TMP, "fenced.epoch")
+release_file = os.path.join(TMP, "release.go")
 chaos = subprocess.Popen(
     [CONTROL, "--socket", s2, "--total-batches", "6",
      "--spine-bin", SPINE, "--python-bin", PYTHON,
      "--pause-on-cursor", "3", "--ready-file", worker_pid_file,
-     "--pause-ms", "5000", "--spine-pid-file", spine_pid_file],
+     "--pause-ms", "5000", "--spine-pid-file", spine_pid_file,
+     "--fenced-file", fenced_file, "--release-file", release_file],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
 )
 try:
@@ -498,31 +503,22 @@ try:
     os.kill(spine_pid, 0)
     os.kill(worker_pid, signal.SIGKILL)
 
-    # Poll OP_PING until supervisor fences epoch 1 -> >= 2.
-    deadline = time.time() + 15.0
-    fenced_epoch = 0
-    last_info = None
-    while time.time() < deadline:
-        try:
-            op, _, _, ep, _, _, _ = xchg(s2, OP_PING, 0, 0, 0, 0, b"\x00" * 12)
-            last_info = (op, ep)
-            if op == OP_PONG and ep >= 2:
-                fenced_epoch = ep
-                break
-        except OSError as e:
-            last_info = repr(e)
-            if chaos.poll() is not None:
-                break
-        time.sleep(0.002)
-    if fenced_epoch < 2:
-        out, err = chaos.communicate(timeout=5)
-        raise AssertionError(
-            f"epoch never fenced >= 2 (last={last_info}, rc={chaos.returncode}, out={out!r}, err={err!r})"
-        )
+    fenced_epoch = wait_for_int(fenced_file)
+    assert fenced_epoch >= 2, f"expected fenced epoch >= 2, got {fenced_epoch}"
+
+    # Confirm OP_PING observes the fenced epoch before injecting stale doorbell.
+    op, _, _, ep, _, _, _ = xchg(s2, OP_PING, 0, 0, 0, 0, b"\x00" * 12)
+    assert op == OP_PONG and ep >= 2, (op, ep)
 
     # Synthetic stale epoch-1 doorbell must be rejected with OP_ERR_STALE_EPOCH (0x06).
     st_op, _, _, st_ep, _, _, _ = xchg(s2, OP_SUBMIT, 1, 1, 3, 3, b"\xaa" * 12)
     assert st_op == OP_STALE and st_ep >= 2, (st_op, st_ep)
+
+    # Release worker #2 to replay cursors 3..5 under the fenced epoch.
+    tmp_rel = release_file + ".tmp"
+    with open(tmp_rel, "w") as rf:
+        rf.write("go\n")
+    os.replace(tmp_rel, release_file)
 
     out, err = chaos.communicate(timeout=45)
     assert chaos.returncode == 0, f"chaos rc={chaos.returncode} stdout={out!r} stderr={err!r}"
