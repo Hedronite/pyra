@@ -312,6 +312,50 @@
         }
       );
 
+      # Isolated persistent Lean 4 4.35.0 verifier OS daemon.
+      # pkgs.lean4 stays strictly inside specsPackages / verifierPackages / verifier checks.
+      verifierPackages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          specs = specsPackages.${system}.pyra-specs;
+        in
+        {
+          pyra-verifier = pkgs.stdenv.mkDerivation {
+            pname = "pyra-verifier";
+            version = "0.1.0";
+            src = ./verifier;
+            nativeBuildInputs = [
+              pkgs.lean4
+              pkgs.makeWrapper
+            ];
+            buildPhase = ''
+              runHook preBuild
+              export HOME=$TMPDIR/home
+              mkdir -p "$HOME" build
+              PREFIX=$(lean --print-prefix)
+              LIBDIR=$(lean --print-libdir)
+              export LEAN_SYSROOT="$PREFIX"
+              export LEAN_PATH="${specs}/lib/lean:$LIBDIR"
+
+              lean -c build/PyraVerifier.c PyraVerifier.lean
+              leanc -O2 -o build/pyra-verifier build/PyraVerifier.c -lleanshared -Wl,-rpath,"$LIBDIR"
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              LIBDIR=$(lean --print-libdir)
+              mkdir -p "$out/bin"
+              cp build/pyra-verifier "$out/bin/pyra-verifier"
+              wrapProgram "$out/bin/pyra-verifier" \
+                --set-default LEAN_SYSROOT "${pkgs.lean4}" \
+                --set-default LEAN_PATH "${specs}/lib/lean:$LIBDIR"
+              runHook postInstall
+            '';
+          };
+        }
+      );
+
       # Zero-NIF, zero-Hex-dependency Gleam PID 1 OTP 28 supervision tree.
       controlPackages = forAllSystems (
         system:
@@ -399,6 +443,7 @@
           inherit (rustPackages.${system}) pyra-spine pyra-py pyra-native;
           inherit (controlPackages.${system}) pyra-control;
           inherit (specsPackages.${system}) pyra-specs;
+          inherit (verifierPackages.${system}) pyra-verifier;
         }
       );
 
@@ -663,6 +708,167 @@ EOF
             grep -q 'custom axiom declaration' "$TMPDIR/unused.err"
 
             cp "${specsPackages.${system}.pyra-specs}/share/pyra/tables.json" "$out"
+          '';
+          pyra-verifier-bench = pkgs.runCommand "pyra-verifier-bench" {
+            nativeBuildInputs = [
+              pkgs.lean4
+              pkgs.python3
+              specsPackages.${system}.pyra-specs
+              verifierPackages.${system}.pyra-verifier
+            ];
+          } ''
+            set -euo pipefail
+            export HOME=$TMPDIR/home
+            mkdir -p "$HOME"
+            LIBDIR=$(lean --print-libdir)
+            export LEAN_SYSROOT="${pkgs.lean4}"
+            export LEAN_PATH="${specsPackages.${system}.pyra-specs}/lib/lean:$LIBDIR"
+
+            cat > "$TMPDIR/ColdThm.lean" << 'EOF'
+import PyraSpecs.Sharding
+theorem cold_add_comm (a b : Nat) : a + b = b + a := Nat.add_comm a b
+EOF
+
+            python3 - << 'PYEOF'
+import json, os, re, statistics, subprocess, time
+
+LEAN = "lean"
+VERIFIER = "${verifierPackages.${system}.pyra-verifier}/bin/pyra-verifier"
+COLD_FILE = os.path.join(os.environ["TMPDIR"], "ColdThm.lean")
+
+# 1. Cold lean baseline (median of 5).
+cold_us = []
+for _ in range(5):
+    t0 = time.perf_counter_ns()
+    subprocess.run([LEAN, COLD_FILE], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cold_us.append((time.perf_counter_ns() - t0) / 1000.0)
+cold_med_us = statistics.median(cold_us)
+
+# 2. Persistent pyra-verifier.
+proc = subprocess.Popen(
+    [VERIFIER],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+ready = proc.stdout.readline().strip()
+m = re.fullmatch(r"READY pid=(\d+) lean=4\.35\.0", ready)
+assert m, f"unexpected READY line: {ready!r}"
+vpid = int(m.group(1))
+
+def req(obj):
+    t0 = time.perf_counter_ns()
+    proc.stdin.write(json.dumps(obj) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    wall_us = (time.perf_counter_ns() - t0) / 1000.0
+    assert line, "unexpected EOF from pyra-verifier"
+    return json.loads(line), wall_us
+
+try:
+    pong, _ = req({"op": "ping", "id": 1})
+    assert pong == {"id": 1, "ok": True, "op": "pong", "pid": vpid}, pong
+
+    src_valid = "theorem t_ok (a b : Nat) : a + b = b + a := Nat.add_comm a b"
+    src_spec = (
+        "theorem t_shard (n r i : Nat) (h : i < n) : "
+        "PyraSpecs.Sharding.shardDecode n (PyraSpecs.Sharding.shardEncode n r i) = (r, i) := "
+        "PyraSpecs.Sharding.shardDecode_encode n r i h"
+    )
+
+    # 2 warmup check_source calls.
+    for w in range(2):
+        r, _ = req({"op": "check_source", "id": 10 + w, "name": "t_ok", "code": src_valid})
+        assert r["ok"] is True, r
+
+    # 20 timed check_source calls.
+    src_us = []
+    for i in range(20):
+        r, wall_us = req({"op": "check_source", "id": 100 + i, "name": "t_ok", "code": src_valid})
+        assert r["ok"] is True and r["axioms"] == [], r
+        src_us.append(wall_us)
+    src_med_us = statistics.median(src_us)
+    speedup_x = cold_med_us / src_med_us
+    assert src_med_us <= 9000.0, f"median_us {src_med_us:.1f} exceeded 9000 us bar"
+    assert speedup_x >= 50.0, f"speedup {speedup_x:.1f}x below 50x bar"
+
+    # Cross-module PyraSpecs.Sharding theorem PASS.
+    r_spec, _ = req({"op": "check_source", "id": 200, "name": "t_shard", "code": src_spec})
+    assert r_spec["ok"] is True and r_spec["axioms"] == [], r_spec
+
+    # 20 timed check_kernel calls + sorry / ill_typed rejections.
+    kern_us = []
+    for i in range(20):
+        r, wall_us = req({"op": "check_kernel", "id": 300 + i, "name": f"k_{i}", "kind": "valid"})
+        assert r["ok"] is True and r["axioms"] == [], r
+        kern_us.append(wall_us)
+    kern_med_us = statistics.median(kern_us)
+    rk_sorry, _ = req({"op": "check_kernel", "id": 350, "name": "k_sorry", "kind": "sorry"})
+    assert rk_sorry["ok"] is False and "sorryAx" in rk_sorry["axioms"], rk_sorry
+    rk_ill, _ = req({"op": "check_kernel", "id": 351, "name": "k_ill", "kind": "ill_typed"})
+    assert rk_ill["ok"] is False, rk_ill
+
+    # All F2 security & soundness teeth must fail closed with daemon survival.
+    bad_cases = [
+        ("sorry", "theorem t_s : 1 + 1 = 2 := by sorry", 50000, "sorryAx"),
+        ("custom_axiom", "axiom cheat : ∀ P : Prop, P", 50000, "security policy"),
+        ("eval", "#eval 1 + 1", 50000, "security policy"),
+        ("set_option", "set_option maxHeartbeats 0", 50000, "security policy"),
+        ("import", "import Lean", 50000, "security policy"),
+        ("unsafe", "unsafe def u : Nat := u", 50000, "security policy"),
+        ("partial", "partial def p : Nat := p", 50000, "security policy"),
+        ("implemented_by", "@[implemented_by Nat.succ] def f (n : Nat) : Nat := n", 50000, "security policy"),
+        ("native_decide", "theorem t_nd : 1 + 1 = 2 := by native_decide", 50000, "security policy"),
+        ("multi_cmd", "theorem t_a : True := trivial\n#eval 42", 50000, "multiple commands"),
+        ("ill_typed", "theorem t_bad (a b : Nat) : a + b = b + a := Nat.zero", 50000, "Type mismatch"),
+        ("heartbeat", "theorem t_hb : (List.range 2000).length = 2000 := by decide", 5, "heartbeats"),
+        ("oversize", "theorem t_big : True := trivial -- " + ("a" * 66000), 50000, "65536"),
+    ]
+    for idx, (label, code, hb, needle) in enumerate(bad_cases):
+        r, _ = req({"op": "check_source", "id": 400 + idx, "name": f"bad_{label}", "code": code, "max_heartbeats": hb})
+        assert r["ok"] is False, f"{label} unexpectedly passed: {r}"
+        hay = r["error"] + " " + " ".join(r["axioms"])
+        assert needle in hay, f"{label} missing expected '{needle}' in {r}"
+
+    # Invalid identifier name rejected.
+    r_name, _ = req({"op": "check_source", "id": 500, "name": "bad-name!", "code": src_valid})
+    assert r_name["ok"] is False, r_name
+
+    # Zero state leakage: re-submitting t_ok passes identically after all failures.
+    r_clean, _ = req({"op": "check_source", "id": 501, "name": "t_ok", "code": src_valid})
+    assert r_clean["ok"] is True and r_clean["axioms"] == [], r_clean
+
+    # Clean ping + shutdown.
+    pong2, _ = req({"op": "ping", "id": 502})
+    assert pong2["ok"] is True and pong2["pid"] == vpid, pong2
+    bye, _ = req({"op": "shutdown", "id": 503})
+    assert bye == {"id": 503, "ok": True, "op": "bye"}, bye
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+
+print(
+    f"BENCH cold_ms={cold_med_us/1000:.2f} src_ms={src_med_us/1000:.3f} "
+    f"speedup_x={speedup_x:.1f} kern_us={kern_med_us:.1f} f2_teeth={len(bad_cases)}"
+)
+
+# Write strictly deterministic summary so --rebuild is bit-for-bit reproducible.
+with open(os.environ["out"], "w") as f:
+    json.dump({
+        "ok": True,
+        "lean": "4.35.0",
+        "f2_teeth_rejected": len(bad_cases),
+        "kernel_samples": 20,
+        "source_samples": 20,
+        "zero_state_leakage": True,
+        "bar_median_us_le": 9000,
+        "bar_speedup_ge": 50,
+    }, f, sort_keys=True)
+    f.write("\n")
+PYEOF
           '';
         }
       );
