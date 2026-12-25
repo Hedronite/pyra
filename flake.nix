@@ -101,6 +101,7 @@
           datumEnv = {
             PYRA_SLOT_DATUM_DIR = "${datums.carat-pyra-slot}";
             PYRA_DLPACK_GUARD_DATUM_DIR = "${datums.carat-pyra-dlpack-guard}";
+            PYRA_RING_DATUM_DIR = "${datums.carat-pyra-ring}";
           };
           # `buildDepsOnly` runs `cargo test --no-run`, which links the whole
           # workspace and hits pyra-py's unresolved extension symbols. Prebuild
@@ -150,7 +151,7 @@
             // datumEnv
             // {
               inherit cargoArtifacts;
-              cargoBuildExtraArgs = "-p pyra-spine";
+              cargoExtraArgs = "-p pyra-spine --bin pyra-spine";
               # The package is an artifact, not a gate: its tests run in
               # checks.pyra-spine-test, which is scoped and does run them.
               # Without this, buildPackage would `cargo test` the whole

@@ -23,16 +23,28 @@
 //! ```
 
 pub mod arena;
+pub mod daemon;
+pub mod doorbell;
 pub mod fdpass;
 pub mod ffi;
 pub mod slot;
 
 pub use arena::{
-    LeaseSpec, PublishError, ShmArena, DATA_OFFSET, SLOT_BYTES, SLOT_COUNT,
-    SLOT_TABLE_BYTES,
+    LeaseSpec, PublishError, ShmArena, DATA_OFFSET, SLOT_BYTES, SLOT_COUNT, SLOT_TABLE_BYTES,
+};
+pub use daemon::{
+    prepare_and_bind, serve_with_shutdown, validate_socket_path, SocketGuard, SpineState,
+    DEFAULT_ARENA_BYTES, DEFAULT_SLOTS, MAX_SOCKET_PATH_LEN, SLOT_PAYLOAD_STRIDE,
+};
+pub use doorbell::{
+    advance_rolling_digest, sha256, DoorbellFrame, FRAME_SIZE, OP_ACK, OP_ERR_INVALID,
+    OP_ERR_STALE_EPOCH, OP_FENCE_EPOCH, OP_PING, OP_PONG, OP_QUERY_COMMITTED, OP_SUBMIT_BATCH,
+    TRACE_ID_LEN,
 };
 pub use fdpass::{recv_arena_fd, recv_fd, send_arena_fd, send_fd, socketpair};
-pub use ffi::{DlpackSpan, PyraSlot, SlotLease, KDLC_CPU, KDLC_CUDA_HOST};
+pub use ffi::{
+    DlpackSpan, PyraRing, PyraSlot, RingEntry, SlotLease, KDLC_CPU, KDLC_CUDA_HOST, PYRA_RING_CAP,
+};
 pub use slot::{same_publish, SlotSnapshot};
 
 /// The layout the Rust mirror promises the Carat header.
@@ -54,5 +66,8 @@ mod tests {
         assert_eq!(offset_of!(PyraSlot, shape), SLOT_SHAPE_OFFSET);
         assert_eq!(size_of::<SlotLease>(), 8 + 8 + 8 + 4 + 4 + 8 * 8);
         assert_eq!(size_of::<DlpackSpan>(), 5 * 4 + 4 + 8 * 3 + 8 * 8 * 2);
+        assert_eq!(size_of::<PyraRing>(), 320);
+        assert_eq!(align_of::<PyraRing>(), 64);
+        assert_eq!(size_of::<RingEntry>(), 16);
     }
 }

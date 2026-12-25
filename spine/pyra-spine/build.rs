@@ -10,9 +10,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DATUMS: [(&str, &str); 2] = [
+const DATUMS: [(&str, &str); 3] = [
     ("PYRA_SLOT_DATUM_DIR", "pyra_slot"),
     ("PYRA_DLPACK_GUARD_DATUM_DIR", "pyra_dlpack_guard"),
+    ("PYRA_RING_DATUM_DIR", "pyra_ring"),
 ];
 
 fn main() {
