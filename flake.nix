@@ -356,6 +356,106 @@
         }
       );
 
+      # Platform-scoped Apple Silicon Metal closure (aarch64-darwin only).
+      # Uses cached nixpkgs torch 2.15.0 + numpy + mlx 0.32.4 without touching uv.lock.
+      metalPackages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        lib.optionalAttrs (system == "aarch64-darwin") (
+          let
+            metalPython = pkgs.python314.withPackages (ps: [
+              ps.torch
+              ps.numpy
+              ps.mlx
+              ps.rich
+            ]);
+            pyraNative = rustPackages.${system}.pyra-native;
+          in
+          {
+            metal = pkgs.runCommand "pyra-metal" {
+              nativeBuildInputs = [ pkgs.makeWrapper ];
+            } ''
+              mkdir -p "$out/bin"
+              makeWrapper "${metalPython}/bin/python3" "$out/bin/pyra-metal-smoke" \
+                --set PYTHONPATH "${pyraNative}/${pkgs.python314.sitePackages}:${self}/src" \
+                --add-flags "-m pyra.ml_smoke"
+            '';
+          }
+        )
+      );
+
+      # Platform-scoped sealed Linux CUDA runtime probe (x86_64-linux only).
+      # Strictly isolated unfree cudaPkgs (cuda_cudart only, NEVER torchWithCuda).
+      cudaOutPackages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        lib.optionalAttrs (system == "x86_64-linux") (
+          let
+            cudaPkgs = import nixpkgs {
+              inherit system;
+              config.allowUnfree = true;
+            };
+            cudart = cudaPkgs.cudaPackages.cuda_cudart;
+            probeSrc = pkgs.writeText "pyra_cuda_probe.c" ''
+              #include <cuda_runtime.h>
+              #include <stdio.h>
+              #include <string.h>
+              int main(int argc, char **argv) {
+                if (argc > 1 && strcmp(argv[1], "--check-abi") == 0) {
+                  printf("pyra-cuda-probe abi=ok cudart_header=%d\n", CUDART_VERSION);
+                  return 0;
+                }
+                int ver = 0;
+                cudaError_t err = cudaRuntimeGetVersion(&ver);
+                if (err != cudaSuccess) {
+                  fprintf(stderr, "cudaRuntimeGetVersion failed: %s\n", cudaGetErrorString(err));
+                  return 1;
+                }
+                printf("pyra-cuda-probe runtime=%d\n", ver);
+                return 0;
+              }
+            '';
+          in
+          {
+            cuda = pkgs.stdenv.mkDerivation {
+              pname = "pyra-cuda";
+              version = "0.1.0";
+              dontUnpack = true;
+              nativeBuildInputs = [
+                pkgs.patchelf
+                cudaPkgs.addDriverRunpath
+              ];
+              buildInputs = [ cudart ];
+              buildPhase = ''
+                runHook preBuild
+                INC="${cudart}/include"
+                if [ -d "${cudart}/lib64" ]; then
+                  LIB="${cudart}/lib64"
+                else
+                  LIB="${cudart}/lib"
+                fi
+                test -f "$INC/cuda_runtime.h"
+                test -d "$LIB"
+                ls "$LIB"/libcudart.so* >/dev/null
+                $CC -O2 -I"$INC" ${probeSrc} -L"$LIB" -Wl,-rpath,"$LIB" -lcudart -o pyra-cuda-probe
+                runHook postBuild
+              '';
+              installPhase = ''
+                runHook preInstall
+                mkdir -p "$out/bin"
+                cp pyra-cuda-probe "$out/bin/pyra-cuda-probe"
+                addDriverRunpath "$out/bin/pyra-cuda-probe"
+                runHook postInstall
+              '';
+            };
+          }
+        )
+      );
+
       # Zero-NIF, zero-Hex-dependency Gleam PID 1 OTP 28 supervision tree.
       controlPackages = forAllSystems (
         system:
@@ -445,6 +545,8 @@
           inherit (specsPackages.${system}) pyra-specs;
           inherit (verifierPackages.${system}) pyra-verifier;
         }
+        // metalPackages.${system}
+        // cudaOutPackages.${system}
       );
 
       apps = forAllSystems (system: {
@@ -654,6 +756,83 @@ PYEOF
           inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard carat-pyra-ring;
           inherit (rustPackages.${system}) pyra-spine-test pyra-dlpack-torch;
           pyra-m2-chaos = pyraM2Chaos;
+          # Platform-scoped accelerator checks (F7).
+        }
+        // lib.optionalAttrs (system == "aarch64-darwin") {
+          pyra-metal-smoke = pkgs.runCommand "pyra-metal-smoke-check" {
+            nativeBuildInputs = [
+              metalPackages.${system}.metal
+              pkgs.python314
+            ];
+          } ''
+            set -euo pipefail
+            OUT=$(${metalPackages.${system}.metal}/bin/pyra-metal-smoke --device auto --steps 5)
+            echo "$OUT"
+            ${pkgs.python314}/bin/python3 - "$OUT" "${specsPackages.${system}.pyra-specs}/share/pyra/tables.json" "${self}/src/pyra/specs.py" << 'PYEOF'
+import importlib.util, json, sys
+_spec = importlib.util.spec_from_file_location("pyra_specs", sys.argv[3])
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
+verify_tables = _mod.verify_tables
+
+res = json.loads(sys.argv[1])
+assert res["ok"] is True, res
+assert res["loss_decreased"] is True, res
+assert res["dlpack_zero_copy"] is True, res
+assert res["mlx_available"] is True, res
+counts = verify_tables(sys.argv[2])
+assert counts == {"sharding": 16, "collective_peers": 12, "rng": 4}, counts
+
+# Strictly deterministic summary so --rebuild is bit-for-bit reproducible.
+import os
+with open(os.environ["out"], "w") as f:
+    json.dump({
+        "ok": True,
+        "dlpack_zero_copy": True,
+        "loss_decreased": True,
+        "mlx_available": True,
+        "tables_verified": counts,
+    }, f, sort_keys=True)
+    f.write("\n")
+PYEOF
+          '';
+        }
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          pyra-cuda-runpath = pkgs.runCommand "pyra-cuda-runpath" {
+            nativeBuildInputs = [
+              cudaOutPackages.${system}.cuda
+              pkgs.binutils
+              pkgs.python3
+            ];
+          } ''
+            set -euo pipefail
+            BIN="${cudaOutPackages.${system}.cuda}/bin/pyra-cuda-probe"
+            unset LD_LIBRARY_PATH
+            READELF=$(readelf -d "$BIN")
+            echo "$READELF"
+            python3 - "$READELF" << 'PYEOF'
+import os, re, sys
+
+text = sys.argv[1]
+needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", text)
+assert any(n.startswith("libcudart.so") for n in needed), f"missing libcudart.so in NEEDED: {needed}"
+
+runpaths = re.findall(r"\((?:RUNPATH|RPATH)\).*?\[([^\]]+)\]", text)
+assert runpaths, f"missing RUNPATH/RPATH in readelf -d:\n{text}"
+entries = [e for rp in runpaths for e in rp.split(":") if e]
+assert entries, f"empty RUNPATH entries: {runpaths}"
+for e in entries:
+    if not (e.startswith("/nix/store/") or e == "/run/opengl-driver/lib"):
+        raise AssertionError(f"disallowed RUNPATH entry: {e!r}")
+    if e.startswith("/usr/lib") or e.startswith("/lib") or e == ".":
+        raise AssertionError(f"ambient RUNPATH entry: {e!r}")
+print("RUNPATH_SEALED_OK:", entries)
+PYEOF
+            "$BIN" --check-abi > "$out"
+            cat "$out"
+          '';
+        }
+        // {
           pyra-m3-verifier = pkgs.runCommand "pyra-m3-verifier" {
             nativeBuildInputs = [
               controlPackages.${system}.pyra-control
