@@ -947,6 +947,71 @@ with open(os.environ["out"], "w") as f:
     f.write("\n")
 PYEOF
           '';
+          pyra-m4a-rlvr =
+            let
+              rlvrPython = pkgs.python314.withPackages (ps: [
+                ps.torch
+                ps.numpy
+                ps.rich
+              ]);
+              rlvrPyPath = "${rustPackages.${system}.pyra-native}/${pkgs.python314.sitePackages}:${self}/src";
+              ctrl = controlPackages.${system}.pyra-control;
+              spine = rustPackages.${system}.pyra-spine;
+              verifier = verifierPackages.${system}.pyra-verifier;
+              grader = carat.packages.${system}.carat-grader;
+              specs = specsPackages.${system}.pyra-specs;
+            in
+            pkgs.runCommand "pyra-m4a-rlvr" {
+              nativeBuildInputs = [
+                ctrl
+                spine
+                verifier
+                grader
+                specs
+                rlvrPython
+                pkgs.coreutils
+              ] ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.darwin.cctools
+                ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.glibc.bin;
+            } ''
+              set -euo pipefail
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export PYTHONPATH="${rlvrPyPath}"
+
+              # (a) Zero NIF shared libraries in pyra-control.
+              nifs=$(find "${ctrl}" \( -name '*.so' -o -name '*.dylib' \))
+              if [ -n "$nifs" ]; then
+                echo "ERROR: NIF binaries found in pyra-control:" >&2
+                echo "$nifs" >&2
+                exit 1
+              fi
+
+              # (b) Zero libleanshared linkage in pyra-spine.
+              ${if pkgs.stdenv.hostPlatform.isDarwin then ''
+                deps=$(otool -L "${spine}/bin/pyra-spine")
+              '' else ''
+                deps=$(ldd "${spine}/bin/pyra-spine")
+              ''}
+              echo "$deps"
+              if printf '%s\n' "$deps" | grep -qi 'libleanshared'; then
+                echo "ERROR: libleanshared linked into pyra-spine" >&2
+                exit 1
+              fi
+
+              # (c) Sandbox-pure 6-plane RLVR loop + live SIGKILL on carat-grader.
+              "${rlvrPython}/bin/python3" "${self}/src/pyra/rlvr_harness.py" \
+                --control-bin "${ctrl}/bin/pyra-control" \
+                --spine-bin "${spine}/bin/pyra-spine" \
+                --verifier-bin "${verifier}/bin/pyra-verifier" \
+                --grader-bin "${grader}/bin/carat-grader" \
+                --datum-root "${self}" \
+                --python-bin "${rlvrPython}/bin/python3" \
+                --tables-json "${specs}/share/pyra/tables.json" \
+                --specs-py "${self}/src/pyra/specs.py" \
+                --timeout-s 180 \
+                --out "$out"
+              cat "$out"
+            '';
           pyra-specs = pkgs.runCommand "pyra-specs-check" {
             nativeBuildInputs = [
               pkgs.lean4
