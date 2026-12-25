@@ -44,6 +44,16 @@ jobs:
             fi
             echo "$datum output and derivation closures are bun-free"
           done
+      - name: pyra-control has no NIF shared libraries
+        run: |
+          ctrl=$(nix build --no-link --print-out-paths .#packages.x86_64-linux.pyra-control)
+          nifs=$(find "$ctrl" \( -name '*.so' -o -name '*.dylib' \))
+          if [ -n "$nifs" ]; then
+            echo "::error::NIF shared libraries found in pyra-control" >&2
+            echo "$nifs" >&2
+            exit 1
+          fi
+          echo "pyra-control is NIF-free ($ctrl)"
       - name: Run the product (network-free)
         run: nix run .#
       - name: Import inside the declared env

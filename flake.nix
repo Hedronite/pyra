@@ -249,6 +249,58 @@
             ]
           )
       );
+
+      pyraVenvs = forAllSystems (
+        system:
+        pythonSets.${system}.mkVirtualEnv "${projectName}-env" (
+          workspace.deps.default // { pyra-native = [ ]; }
+        )
+      );
+
+      # Zero-NIF, zero-Hex-dependency Gleam PID 1 OTP 28 supervision tree.
+      controlPackages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          pyra-control = pkgs.stdenv.mkDerivation {
+            pname = "pyra-control";
+            version = "0.1.0";
+            src = ./control;
+            nativeBuildInputs = [
+              pkgs.gleam
+              pkgs.beamPackages.erlang
+              pkgs.makeWrapper
+            ];
+            buildPhase = ''
+              runHook preBuild
+              export HOME=$TMPDIR/home
+              mkdir -p "$HOME"
+              gleam build --target erlang
+              gleam export erlang-shipment
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/lib/pyra-control" "$out/bin"
+              cp -r build/erlang-shipment/. "$out/lib/pyra-control/"
+              cat > "$out/bin/pyra-control" <<EOF
+              #!${pkgs.bash}/bin/bash
+              set -euo pipefail
+              PA_ARGS=()
+              for ebin in "$out/lib/pyra-control"/*/ebin; do
+                PA_ARGS+=(-pa "\$ebin")
+              done
+              exec ${pkgs.beamPackages.erlang}/bin/erl "\''${PA_ARGS[@]}" -noshell -eval 'pyra_control:main().' -extra "\$@"
+              EOF
+              chmod +x "$out/bin/pyra-control"
+              wrapProgram "$out/bin/pyra-control"                 --prefix PATH : "${lib.makeBinPath [ pkgs.beamPackages.erlang pkgs.coreutils ]}"
+              runHook postInstall
+            '';
+          };
+        }
+      );
     in
     {
       # `nix flake new -t github:Hedronite/pyra`
@@ -283,15 +335,14 @@
         {
           # mkVirtualEnv builds the world; mkApplication locks the door.
           default = mkApplication {
-            venv = pythonSet.mkVirtualEnv "${projectName}-env" (
-              workspace.deps.default // { pyra-native = [ ]; }
-            );
+            venv = pyraVenvs.${system};
             package = pythonSet.${projectName};
           };
         }
         // datumPackages.${system}
         // {
           inherit (rustPackages.${system}) pyra-spine pyra-py pyra-native;
+          inherit (controlPackages.${system}) pyra-control;
         }
       );
 
@@ -352,6 +403,150 @@
             # Compat script. Same entry point as pyra.
             ${app}/bin/python-gate > /dev/null
           '';
+          pyraControl = controlPackages.${system}.pyra-control;
+          pyraSpine = rustPackages.${system}.pyra-spine;
+          pyraPython = "${pyraVenvs.${system}}/bin/python";
+          pyraM2Chaos = pkgs.runCommand "pyra-m2-chaos" {
+            nativeBuildInputs = [
+              pyraControl
+              pyraSpine
+              pkgs.python3
+              pkgs.coreutils
+            ];
+          } ''
+            set -euo pipefail
+            nifs=$(find ${pyraControl} \( -name '*.so' -o -name '*.dylib' \))
+            if [ -n "$nifs" ]; then
+              echo "ERROR: NIF binaries found in pyra-control:" >&2
+              echo "$nifs" >&2
+              exit 1
+            fi
+            python3 - << 'PYEOF'
+import hashlib, json, os, signal, socket, struct, subprocess, sys, time
+
+CONTROL = "${pyraControl}/bin/pyra-control"
+SPINE = "${pyraSpine}/bin/pyra-spine"
+PYTHON = "${pyraPython}"
+TMP = os.environ["TMPDIR"]
+
+FRAME = struct.Struct("!BBHQII12s")
+OP_PING, OP_PONG, OP_SUBMIT, OP_STALE = 1, 2, 4, 6
+
+def xchg(sock_path, op, wid, epoch, slot, cursor, trace):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(sock_path)
+        s.sendall(FRAME.pack(op, wid, 0, epoch, slot, cursor, trace))
+        buf = bytearray()
+        while len(buf) < 32:
+            chunk = s.recv(32 - len(buf))
+            assert chunk, "unexpected EOF"
+            buf.extend(chunk)
+        return FRAME.unpack(bytes(buf))
+
+def expected_digest(n):
+    d = b"\x00" * 12
+    for c in range(n):
+        t = hashlib.sha256(f"pyra-batch-v1:{c}".encode()).digest()[:12]
+        d = hashlib.sha256(d + c.to_bytes(4, "big") + t).digest()[:12]
+    return d.hex()
+
+def wait_for_int(path, timeout=15.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(path):
+            txt = open(path).read().strip()
+            if txt:
+                return int(txt)
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+s1 = os.path.join(TMP, "p1.sock")
+s2 = os.path.join(TMP, "p2.sock")
+assert len(s1) <= 103 and len(s2) <= 103, f"socket too long: {len(s1)} {len(s2)}"
+
+# Clean reference run (6 batches, no kill).
+ref = subprocess.run(
+    [CONTROL, "--socket", s1, "--total-batches", "6",
+     "--spine-bin", SPINE, "--python-bin", PYTHON],
+    check=True, capture_output=True, text=True, timeout=60,
+)
+ref_lines = [ln for ln in ref.stdout.splitlines() if ln.strip()]
+assert len(ref_lines) == 1, f"expected 1 JSON line, got {ref.stdout!r}"
+ref_sum = json.loads(ref_lines[0])
+assert ref_sum["restarts"] == 0, ref_sum
+assert ref_sum["initial_epoch"] == 1, ref_sum
+assert ref_sum["final_epoch"] == 1, ref_sum
+assert ref_sum["committed_batches"] == 6, ref_sum
+assert not os.path.exists(s1), "p1.sock not unlinked"
+ref_digest = ref_sum["digest_hex"]
+assert ref_digest == expected_digest(6), (ref_digest, expected_digest(6))
+
+# Live SIGKILL chaos run (6 batches, kill worker paused at cursor 3).
+worker_pid_file = os.path.join(TMP, "worker.pid")
+spine_pid_file = os.path.join(TMP, "spine.pid")
+chaos = subprocess.Popen(
+    [CONTROL, "--socket", s2, "--total-batches", "6",
+     "--spine-bin", SPINE, "--python-bin", PYTHON,
+     "--pause-on-cursor", "3", "--ready-file", worker_pid_file,
+     "--pause-ms", "5000", "--spine-pid-file", spine_pid_file],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+)
+try:
+    spine_pid = wait_for_int(spine_pid_file)
+    worker_pid = wait_for_int(worker_pid_file)
+    os.kill(spine_pid, 0)
+    os.kill(worker_pid, signal.SIGKILL)
+
+    # Poll OP_PING until supervisor fences epoch 1 -> >= 2.
+    deadline = time.time() + 15.0
+    fenced_epoch = 0
+    last_info = None
+    while time.time() < deadline:
+        try:
+            op, _, _, ep, _, _, _ = xchg(s2, OP_PING, 0, 0, 0, 0, b"\x00" * 12)
+            last_info = (op, ep)
+            if op == OP_PONG and ep >= 2:
+                fenced_epoch = ep
+                break
+        except OSError as e:
+            last_info = repr(e)
+            if chaos.poll() is not None:
+                break
+        time.sleep(0.002)
+    if fenced_epoch < 2:
+        out, err = chaos.communicate(timeout=5)
+        raise AssertionError(
+            f"epoch never fenced >= 2 (last={last_info}, rc={chaos.returncode}, out={out!r}, err={err!r})"
+        )
+
+    # Synthetic stale epoch-1 doorbell must be rejected with OP_ERR_STALE_EPOCH (0x06).
+    st_op, _, _, st_ep, _, _, _ = xchg(s2, OP_SUBMIT, 1, 1, 3, 3, b"\xaa" * 12)
+    assert st_op == OP_STALE and st_ep >= 2, (st_op, st_ep)
+
+    out, err = chaos.communicate(timeout=45)
+    assert chaos.returncode == 0, f"chaos rc={chaos.returncode} stdout={out!r} stderr={err!r}"
+finally:
+    if chaos.poll() is None:
+        chaos.kill()
+        chaos.wait(timeout=5)
+
+chaos_lines = [ln for ln in out.splitlines() if ln.strip()]
+assert len(chaos_lines) == 1, f"expected 1 JSON line, got {out!r} stderr={err!r}"
+chaos_sum = json.loads(chaos_lines[0])
+assert chaos_sum["spine_pid"] == spine_pid, (chaos_sum, spine_pid)
+assert chaos_sum["restarts"] >= 1, chaos_sum
+assert chaos_sum["final_epoch"] >= 2, chaos_sum
+assert chaos_sum["committed_batches"] == 6, chaos_sum
+assert chaos_sum["digest_hex"] == ref_digest, (chaos_sum["digest_hex"], ref_digest)
+assert not os.path.exists(s1), "p1.sock leaked"
+assert not os.path.exists(s2), "p2.sock leaked"
+
+with open(os.environ["out"], "w") as f:
+    json.dump({"ok": True, "committed_batches": 6, "digest_hex": ref_digest, "zero_nifs": True}, f, sort_keys=True)
+    f.write("\n")
+PYEOF
+          '';
         in
         {
           pyra-runs = pyraRuns;
@@ -361,6 +556,7 @@
           # archive. Pure sandbox, zero network, zero Bun.
           inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard carat-pyra-ring;
           inherit (rustPackages.${system}) pyra-spine-test pyra-dlpack-torch;
+          pyra-m2-chaos = pyraM2Chaos;
         }
       );
     };
