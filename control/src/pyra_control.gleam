@@ -1,8 +1,8 @@
 //// Pyra PID 1 OTP 28 control plane (zero NIFs, zero Hex dependencies).
 ////
 //// Owns all typed domain models, exact 32-byte big-endian doorbell framing,
-//// CLI parsing/validation, WorkloadCoordinator state transitions, and
-//// VerifierMonitor chaos/recovery policies.
+//// CLI parsing/validation, WorkloadCoordinator state transitions,
+//// VerifierMonitor chaos policies, and M4a dual-oracle RLVR candidates.
 //// Thin OTP 28 glue (supervisor, gen_server, OS ports, gen_tcp AF_UNIX,
 //// file I/O, json:encode/decode) lives in `pyra_control_ffi.erl`.
 
@@ -19,6 +19,7 @@ pub type OptInt {
 pub type RunMode {
   ModeWorkload
   ModeVerifierChaos
+  ModeRlvr
 }
 
 pub type DoorbellOp {
@@ -168,8 +169,11 @@ pub type ControlConfig {
     spine_bin: OptStr,
     python_bin: OptStr,
     verifier_bin: OptStr,
+    grader_bin: OptStr,
+    datum_root: OptStr,
     spine_pid_file: OptStr,
     verifier_pid_file: OptStr,
+    grader_pid_file: OptStr,
     pause_on_cursor: OptInt,
     ready_file: OptStr,
     pause_ms: OptInt,
@@ -187,8 +191,11 @@ pub fn default_config() -> ControlConfig {
     spine_bin: NoStr,
     python_bin: NoStr,
     verifier_bin: NoStr,
+    grader_bin: NoStr,
+    datum_root: NoStr,
     spine_pid_file: NoStr,
     verifier_pid_file: NoStr,
+    grader_pid_file: NoStr,
     pause_on_cursor: NoInt,
     ready_file: NoStr,
     pause_ms: NoInt,
@@ -212,6 +219,8 @@ fn parse_args_loop(
       parse_args_loop(rest, ControlConfig(..cfg, mode: ModeWorkload))
     ["--mode", "verifier-chaos", ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, mode: ModeVerifierChaos))
+    ["--mode", "rlvr", ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, mode: ModeRlvr))
     ["--mode", val, ..] -> Error("unknown --mode value: " <> val)
     ["--socket", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, socket: SomeStr(val)))
@@ -227,6 +236,10 @@ fn parse_args_loop(
       parse_args_loop(rest, ControlConfig(..cfg, python_bin: SomeStr(val)))
     ["--verifier-bin", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, verifier_bin: SomeStr(val)))
+    ["--grader-bin", val, ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, grader_bin: SomeStr(val)))
+    ["--datum-root", val, ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, datum_root: SomeStr(val)))
     ["--spine-pid-file", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, spine_pid_file: SomeStr(val)))
     ["--verifier-pid-file", val, ..rest] ->
@@ -234,6 +247,8 @@ fn parse_args_loop(
         rest,
         ControlConfig(..cfg, verifier_pid_file: SomeStr(val)),
       )
+    ["--grader-pid-file", val, ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, grader_pid_file: SomeStr(val)))
     ["--pause-on-cursor", val, ..rest] ->
       case parse_int(val) {
         Ok(n) ->
@@ -274,13 +289,14 @@ pub fn validate_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
         False ->
           case resolve_bin(cfg.spine_bin, "PYRA_SPINE_BIN", "pyra-spine") {
             Error(msg) -> Error(msg)
-            Ok(sb) ->
+            Ok(sb) -> {
+              let c1 = ControlConfig(..cfg, spine_bin: SomeStr(sb))
               case cfg.mode {
-                ModeWorkload ->
-                  validate_workload_config(ControlConfig(..cfg, spine_bin: SomeStr(sb)))
-                ModeVerifierChaos ->
-                  validate_verifier_config(ControlConfig(..cfg, spine_bin: SomeStr(sb)))
+                ModeWorkload -> validate_workload_config(c1)
+                ModeVerifierChaos -> validate_verifier_config(c1)
+                ModeRlvr -> validate_rlvr_config(c1)
               }
+            }
           }
       }
   }
@@ -308,11 +324,44 @@ fn validate_verifier_config(cfg: ControlConfig) -> Result(ControlConfig, String)
   }
 }
 
+fn validate_rlvr_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
+  case cfg.datum_root {
+    NoStr -> Error("missing required --datum-root for --mode rlvr")
+    SomeStr(_) ->
+      case resolve_bin(cfg.verifier_bin, "PYRA_VERIFIER_BIN", "pyra-verifier") {
+        Error(msg) -> Error(msg)
+        Ok(vb) ->
+          case resolve_bin(cfg.grader_bin, "PYRA_GRADER_BIN", "carat-grader") {
+            Error(msg) -> Error(msg)
+            Ok(gb) ->
+              case resolve_bin(cfg.python_bin, "PYRA_PYTHON_BIN", "python3") {
+                Error(msg) -> Error(msg)
+                Ok(pb) ->
+                  Ok(ControlConfig(
+                    ..cfg,
+                    verifier_bin: SomeStr(vb),
+                    grader_bin: SomeStr(gb),
+                    python_bin: SomeStr(pb),
+                  ))
+              }
+          }
+      }
+  }
+}
+
 // Config accessors so Erlang glue never depends on Gleam record tuple layout.
+pub fn config_mode_name(cfg: ControlConfig) -> String {
+  case cfg.mode {
+    ModeWorkload -> "workload"
+    ModeVerifierChaos -> "verifier-chaos"
+    ModeRlvr -> "rlvr"
+  }
+}
+
 pub fn config_is_verifier_chaos(cfg: ControlConfig) -> Bool {
   case cfg.mode {
     ModeVerifierChaos -> True
-    ModeWorkload -> False
+    _ -> False
   }
 }
 
@@ -332,12 +381,24 @@ pub fn config_verifier_bin(cfg: ControlConfig) -> String {
   opt_str_or(cfg.verifier_bin, "")
 }
 
+pub fn config_grader_bin(cfg: ControlConfig) -> String {
+  opt_str_or(cfg.grader_bin, "")
+}
+
+pub fn config_datum_root(cfg: ControlConfig) -> String {
+  opt_str_or(cfg.datum_root, "")
+}
+
 pub fn config_spine_pid_file(cfg: ControlConfig) -> String {
   opt_str_or(cfg.spine_pid_file, "")
 }
 
 pub fn config_verifier_pid_file(cfg: ControlConfig) -> String {
   opt_str_or(cfg.verifier_pid_file, "")
+}
+
+pub fn config_grader_pid_file(cfg: ControlConfig) -> String {
+  opt_str_or(cfg.grader_pid_file, "")
 }
 
 pub fn config_fenced_file(cfg: ControlConfig) -> String {
@@ -457,6 +518,240 @@ pub fn verifier_f2_cases() -> List(VerifierCase) {
   ]
 }
 
+pub fn rlvr_lean_hostile_cases() -> List(VerifierCase) {
+  [
+    VerifierCase(
+      id: 201,
+      name: "rlvr_sorry",
+      code: "theorem rlvr_sorry : 1 + 1 = 2 := by sorry",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 202,
+      name: "rlvr_example_sorry",
+      code: "example : 1 + 1 = 3 := by sorry",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 203,
+      name: "rlvr_eval",
+      code: "#eval 1 + 1",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 204,
+      name: "rlvr_by_elab",
+      code: "theorem rlvr_el : True := by_elab pure (Lean.mkConst `True.intro)",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 205,
+      name: "rlvr_native_decide",
+      code: "theorem rlvr_nd : 1 + 1 = 2 := by native_decide",
+      expect_ok: False,
+    ),
+  ]
+}
+
+// Carat RLVR candidate cases for `--mode rlvr`.
+pub type CaratCase {
+  CaratCase(
+    id: String,
+    module: String,
+    datum_header: String,
+    candidate_c: String,
+    mode: String,
+    reference_c: OptStr,
+    wasm_test_c: OptStr,
+    expected_datum_hash: OptStr,
+    wasm_fuel: Int,
+    expect_verdict: String,
+    expect_pass: Bool,
+    expect_code: String,
+    expect_alt_code: String,
+    expect_fuel_exhausted: Bool,
+  )
+}
+
+pub fn carat_case_id(c: CaratCase) -> String {
+  c.id
+}
+
+pub fn carat_case_module(c: CaratCase) -> String {
+  c.module
+}
+
+pub fn carat_case_datum_header(c: CaratCase) -> String {
+  c.datum_header
+}
+
+pub fn carat_case_candidate_c(c: CaratCase) -> String {
+  c.candidate_c
+}
+
+pub fn carat_case_mode(c: CaratCase) -> String {
+  c.mode
+}
+
+pub fn carat_case_reference_c(c: CaratCase) -> String {
+  opt_str_or(c.reference_c, "")
+}
+
+pub fn carat_case_wasm_test_c(c: CaratCase) -> String {
+  opt_str_or(c.wasm_test_c, "")
+}
+
+pub fn carat_case_expected_datum_hash(c: CaratCase) -> String {
+  opt_str_or(c.expected_datum_hash, "")
+}
+
+pub fn carat_case_wasm_fuel(c: CaratCase) -> Int {
+  c.wasm_fuel
+}
+
+pub fn carat_case_expect_verdict(c: CaratCase) -> String {
+  c.expect_verdict
+}
+
+pub fn carat_case_expect_pass(c: CaratCase) -> Bool {
+  c.expect_pass
+}
+
+pub fn carat_case_expect_code(c: CaratCase) -> String {
+  c.expect_code
+}
+
+pub fn carat_case_expect_alt_code(c: CaratCase) -> String {
+  c.expect_alt_code
+}
+
+pub fn carat_case_expect_fuel_exhausted(c: CaratCase) -> Bool {
+  c.expect_fuel_exhausted
+}
+
+fn valid_smoke_c() -> String {
+  "#include \"smoke.h\"\nuint32_t smoke_slot_get(const smoke_slot *s) { return s->_value; }\nvoid smoke_slot_set(smoke_slot *s, uint32_t v) { s->_value = v; }\nbool smoke_slot_swap(smoke_slot *a, smoke_slot *b) { uint32_t t = a->_value; a->_value = b->_value; b->_value = t; return true; }\n"
+}
+
+fn forged_smoke_malloc_c() -> String {
+  "#include <stdlib.h>\n#include \"smoke.h\"\nuint32_t smoke_slot_get(const smoke_slot *s) { return s->_value; }\nvoid smoke_slot_set(smoke_slot *s, uint32_t v) { void *p = malloc(8); (void)p; s->_value = v; }\nbool smoke_slot_swap(smoke_slot *a, smoke_slot *b) { uint32_t t = a->_value; a->_value = b->_value; b->_value = t; return true; }\n"
+}
+
+fn smoke_ok_test_c() -> String {
+  "#include \"smoke.h\"\nint main(void) { smoke_slot s = {0}; smoke_slot_set(&s, 42u); if (smoke_slot_get(&s) != 42u) return 1; smoke_slot a = {1u}, b = {2u}; smoke_slot_swap(&a, &b); return (smoke_slot_get(&a) == 2u && smoke_slot_get(&b) == 1u) ? 0 : 2; }\n"
+}
+
+fn smoke_loop_test_c() -> String {
+  "#include \"smoke.h\"\nint main(void) { while (1) {} return 0; }\n"
+}
+
+pub fn rlvr_carat_valid_full_case() -> CaratCase {
+  CaratCase(
+    id: "carat-valid-full",
+    module: "smoke",
+    datum_header: "abi/smoke.h",
+    candidate_c: valid_smoke_c(),
+    mode: "full",
+    reference_c: SomeStr("abi/smoke.c"),
+    wasm_test_c: SomeStr(smoke_ok_test_c()),
+    expected_datum_hash: NoStr,
+    wasm_fuel: 50_000_000,
+    expect_verdict: "pass",
+    expect_pass: True,
+    expect_code: "",
+    expect_alt_code: "",
+    expect_fuel_exhausted: False,
+  )
+}
+
+pub fn rlvr_carat_valid_check_case() -> CaratCase {
+  CaratCase(
+    id: "carat-post-respawn",
+    module: "smoke",
+    datum_header: "abi/smoke.h",
+    candidate_c: valid_smoke_c(),
+    mode: "check",
+    reference_c: NoStr,
+    wasm_test_c: NoStr,
+    expected_datum_hash: NoStr,
+    wasm_fuel: 50_000_000,
+    expect_verdict: "pass",
+    expect_pass: True,
+    expect_code: "",
+    expect_alt_code: "",
+    expect_fuel_exhausted: False,
+  )
+}
+
+pub fn rlvr_carat_hostile_cases() -> List(CaratCase) {
+  [
+    CaratCase(
+      id: "carat-forged-malloc",
+      module: "smoke",
+      datum_header: "abi/smoke.h",
+      candidate_c: forged_smoke_malloc_c(),
+      mode: "check",
+      reference_c: NoStr,
+      wasm_test_c: NoStr,
+      expected_datum_hash: NoStr,
+      wasm_fuel: 50_000_000,
+      expect_verdict: "fail",
+      expect_pass: False,
+      expect_code: "CARAT-COST-001",
+      expect_alt_code: "CARAT-AUTH-001",
+      expect_fuel_exhausted: False,
+    ),
+    CaratCase(
+      id: "carat-wasm-loop",
+      module: "smoke",
+      datum_header: "abi/smoke.h",
+      candidate_c: valid_smoke_c(),
+      mode: "wasm",
+      reference_c: NoStr,
+      wasm_test_c: SomeStr(smoke_loop_test_c()),
+      expected_datum_hash: NoStr,
+      wasm_fuel: 200_000,
+      expect_verdict: "fail",
+      expect_pass: False,
+      expect_code: "CARAT-GRADE-002",
+      expect_alt_code: "",
+      expect_fuel_exhausted: True,
+    ),
+    CaratCase(
+      id: "carat-path-traversal",
+      module: "smoke",
+      datum_header: "../etc/passwd.h",
+      candidate_c: valid_smoke_c(),
+      mode: "check",
+      reference_c: NoStr,
+      wasm_test_c: NoStr,
+      expected_datum_hash: NoStr,
+      wasm_fuel: 50_000_000,
+      expect_verdict: "error",
+      expect_pass: False,
+      expect_code: "CARAT-GRADE-002",
+      expect_alt_code: "",
+      expect_fuel_exhausted: False,
+    ),
+    CaratCase(
+      id: "carat-wrong-hash",
+      module: "smoke",
+      datum_header: "abi/smoke.h",
+      candidate_c: valid_smoke_c(),
+      mode: "check",
+      reference_c: NoStr,
+      wasm_test_c: NoStr,
+      expected_datum_hash: SomeStr("0000000000000000"),
+      wasm_fuel: 50_000_000,
+      expect_verdict: "error",
+      expect_pass: False,
+      expect_code: "CARAT-GRADE-002",
+      expect_alt_code: "",
+      expect_fuel_exhausted: False,
+    ),
+  ]
+}
+
 pub fn on_verifier_exit(
   restarts: Int,
   max_restarts: Int,
@@ -467,6 +762,23 @@ pub fn on_verifier_exit(
     True ->
       Error(
         "verifier max restarts exceeded (last exit="
+        <> int_to_string(exit_status)
+        <> ")",
+      )
+    False -> Ok(next_restarts)
+  }
+}
+
+pub fn on_grader_exit(
+  restarts: Int,
+  max_restarts: Int,
+  exit_status: Int,
+) -> Result(Int, String) {
+  let next_restarts = restarts + 1
+  case next_restarts > max_restarts {
+    True ->
+      Error(
+        "grader max restarts exceeded (last exit="
         <> int_to_string(exit_status)
         <> ")",
       )
