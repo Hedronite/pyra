@@ -1,8 +1,8 @@
 -module(pyra_control_ffi).
 
 %% Thin OTP 28 glue for `pyra_control.gleam` (zero NIFs, zero Hex deps).
-%% All protocol framing, CLI parsing, validation, coordinator transitions, and
-%% verifier chaos case definitions live in typed Gleam (`pyra_control`).
+%% All protocol framing, CLI parsing, validation, coordinator transitions,
+%% verifier chaos cases, and Carat/Lean RLVR cases live in typed Gleam.
 
 -export([
     get_plain_args/0,
@@ -16,6 +16,7 @@
     start_spine_monitor/1,
     start_workload_coord/2,
     start_verifier_monitor/2,
+    start_rlvr_coord/2,
     init/1,
     handle_call/3,
     handle_cast/2,
@@ -28,6 +29,7 @@
 -define(SPINE_NAME, pyra_spine_monitor).
 -define(COORD_NAME, pyra_workload_coordinator).
 -define(VERIFIER_NAME, pyra_verifier_monitor).
+-define(RLVR_NAME, pyra_rlvr_coordinator).
 
 %% -------------------------------------------------------------------------
 %% Primitives called by Gleam
@@ -100,7 +102,7 @@ run_supervisor(Cfg) ->
                     io:format(standard_error, "pyra-control supervisor exited: ~p~n", [Reason]),
                     erlang:halt(1, [{flush, true}]),
                     1
-            after 120000 ->
+            after 180000 ->
                 stop_supervisor(SupPid, MonRef),
                 io:format(standard_error, "pyra-control timed out~n", []),
                 erlang:halt(1, [{flush, true}]),
@@ -131,6 +133,9 @@ start_workload_coord(Cfg, Waiter) ->
 start_verifier_monitor(Cfg, Waiter) ->
     gen_server:start_link({local, ?VERIFIER_NAME}, ?MODULE, {verifier, Cfg, Waiter}, []).
 
+start_rlvr_coord(Cfg, Waiter) ->
+    gen_server:start_link({local, ?RLVR_NAME}, ?MODULE, {rlvr, Cfg, Waiter}, []).
+
 %% -------------------------------------------------------------------------
 %% Combined OTP callbacks (tagged init/1 for supervisor & gen_server roles)
 %% -------------------------------------------------------------------------
@@ -149,8 +154,8 @@ init({sup, Cfg, Waiter}) ->
         type => worker,
         modules => [?MODULE]
     },
-    SecondSpec = case pyra_control:config_is_verifier_chaos(Cfg) of
-        true ->
+    SecondSpec = case pyra_control:config_mode_name(Cfg) of
+        <<"verifier-chaos">> ->
             #{
                 id => pyra_verifier_monitor,
                 start => {?MODULE, start_verifier_monitor, [Cfg, Waiter]},
@@ -159,7 +164,16 @@ init({sup, Cfg, Waiter}) ->
                 type => worker,
                 modules => [?MODULE]
             };
-        false ->
+        <<"rlvr">> ->
+            #{
+                id => pyra_rlvr_coordinator,
+                start => {?MODULE, start_rlvr_coord, [Cfg, Waiter]},
+                restart => temporary,
+                shutdown => 15000,
+                type => worker,
+                modules => [?MODULE]
+            };
+        _ ->
             #{
                 id => pyra_workload_coordinator,
                 start => {?MODULE, start_workload_coord, [Cfg, Waiter]},
@@ -242,6 +256,30 @@ init({verifier, Cfg, Waiter}) ->
         pre_kill_valid_ok => false,
         pre_kill_f2_rejected => 0,
         stopping => false
+    }};
+
+init({rlvr, Cfg, Waiter}) ->
+    process_flag(trap_exit, true),
+    Info = gen_server:call(?SPINE_NAME, get_info, 10000),
+    self() ! start_rlvr_episode,
+    {ok, #{
+        role => rlvr,
+        cfg => Cfg,
+        waiter => Waiter,
+        spine_pid => maps:get(spine_pid, Info),
+        initial_epoch => maps:get(initial_epoch, Info),
+        verifier_port => undefined,
+        verifier_pid => undefined,
+        grader_port => undefined,
+        initial_grader_pid => undefined,
+        final_grader_pid => undefined,
+        grader_restarts => 0,
+        carat_valid_passed => 0,
+        carat_hostile_rejected => 0,
+        lean_valid_passed => 0,
+        lean_hostile_rejected => 0,
+        rewards => [],
+        stopping => false
     }}.
 
 %% SpineMonitor calls
@@ -272,7 +310,7 @@ handle_info({Port, {exit_status, Code}}, #{role := spine, port := Port, stopping
 handle_info({Port, {data, _}}, #{role := spine, port := Port} = State) ->
     {noreply, State};
 
-%% WorkloadCoordinator info
+%% WorkloadCoordinator info (M2)
 handle_info(spawn_worker, #{role := coord, cfg := Cfg, gstate := GState} = State) ->
     PyBin = binary_to_list(pyra_control:config_python_bin(Cfg)),
     Args = [binary_to_list(A) || A <- pyra_control:worker_args(GState)],
@@ -330,6 +368,54 @@ handle_info({Port, {exit_status, Status}}, #{role := verifier, verifier_port := 
             fail_and_stop(State#{verifier_port => undefined}, Reason)
     end;
 
+%% RlvrCoordinator info (M4a 6-plane dual-oracle RLVR mode)
+handle_info(start_rlvr_episode, #{role := rlvr, cfg := Cfg} = State) ->
+    VerifierBin = binary_to_list(pyra_control:config_verifier_bin(Cfg)),
+    GraderBin = binary_to_list(pyra_control:config_grader_bin(Cfg)),
+    DatumRoot = binary_to_list(pyra_control:config_datum_root(Cfg)),
+    case spawn_verifier(VerifierBin) of
+        {error, Reason} ->
+            fail_rlvr_and_stop(State, Reason);
+        {ok, VPort, VPid} ->
+            State1 = State#{verifier_port => VPort, verifier_pid => VPid},
+            case spawn_grader(GraderBin, DatumRoot) of
+                {error, Reason} ->
+                    fail_rlvr_and_stop(State1, Reason);
+                {ok, GPort, GPid} ->
+                    State2 = State1#{
+                        grader_port => GPort,
+                        initial_grader_pid => GPid,
+                        final_grader_pid => GPid
+                    },
+                    run_rlvr_pre_chaos(State2)
+            end
+    end;
+handle_info({Port, {data, _}}, #{role := rlvr, verifier_port := Port} = State) ->
+    {noreply, State};
+handle_info({Port, {data, _}}, #{role := rlvr, grader_port := Port} = State) ->
+    {noreply, State};
+handle_info({Port, {exit_status, _Code}}, #{role := rlvr, grader_port := Port, stopping := true} = State) ->
+    {noreply, State#{grader_port => undefined}};
+handle_info({Port, {exit_status, Status}}, #{role := rlvr, grader_port := Port, stopping := false, cfg := Cfg} = State) ->
+    Restarts0 = maps:get(grader_restarts, State),
+    MaxRestarts = pyra_control:config_max_restarts(Cfg),
+    case pyra_control:on_grader_exit(Restarts0, MaxRestarts, Status) of
+        {ok, NextRestarts} ->
+            handle_rlvr_grader_respawn(State#{
+                grader_port => undefined,
+                grader_restarts => NextRestarts
+            });
+        {error, Reason} ->
+            fail_rlvr_and_stop(State#{grader_port => undefined}, Reason)
+    end;
+handle_info({Port, {exit_status, _Code}}, #{role := rlvr, verifier_port := Port, stopping := true} = State) ->
+    {noreply, State#{verifier_port => undefined}};
+handle_info({Port, {exit_status, Code}}, #{role := rlvr, verifier_port := Port, stopping := false} = State) ->
+    fail_rlvr_and_stop(
+        State#{verifier_port => undefined},
+        iolist_to_binary(io_lib:format("pyra-verifier exited unexpectedly: ~p", [Code]))
+    );
+
 handle_info(_Msg, State) ->
     {noreply, State}.
 
@@ -341,6 +427,10 @@ terminate(_Reason, #{role := verifier, verifier_port := Port, current_verifier_p
         when Port =/= undefined ->
     _ = stop_verifier_port(Port, VPid),
     ok;
+terminate(_Reason, #{role := rlvr, stopping := false} = State) ->
+    _ = stop_verifier_port(maps:get(verifier_port, State), maps:get(verifier_pid, State)),
+    _ = stop_grader_port(maps:get(grader_port, State), maps:get(final_grader_pid, State)),
+    ok;
 terminate(_Reason, _State) ->
     ok.
 
@@ -348,7 +438,7 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 %% -------------------------------------------------------------------------
-%% Coordinator action runners (driven by Gleam decisions)
+%% Coordinator action runners (M2 workload & M3 verifier chaos)
 %% -------------------------------------------------------------------------
 
 handle_query(#{gstate := GState, waiter := Waiter} = State) ->
@@ -405,14 +495,7 @@ handle_verifier_respawn(#{cfg := Cfg, waiter := Waiter} = State) ->
         {ok, Port, FinalPid} when FinalPid =/= InitPid ->
             case run_post_respawn_checks(Port, FinalPid) of
                 {ok, ValidOk, SorryRejected} ->
-                    SpinePongOk = case gen_server:call(?SPINE_NAME, {doorbell, pyra_control:ping_frame()}, 10000) of
-                        {ok, ReplyBytes} ->
-                            case pyra_control:on_ping_reply(ReplyBytes) of
-                                {ok, _Ep} -> true;
-                                _ -> false
-                            end;
-                        _ -> false
-                    end,
+                    SpinePongOk = ping_spine_ok(),
                     ok = stop_verifier_port(Port, FinalPid),
                     ok = gen_server:call(?SPINE_NAME, stop_spine, 15000),
                     Summary = #{
@@ -444,14 +527,268 @@ handle_verifier_respawn(#{cfg := Cfg, waiter := Waiter} = State) ->
             fail_and_stop(State, Reason)
     end.
 
+%% -------------------------------------------------------------------------
+%% M4a RLVR episode runner (pyra-spine + pyra-verifier + carat-grader + pyra.rlvr)
+%% -------------------------------------------------------------------------
+
+run_rlvr_pre_chaos(#{cfg := Cfg, verifier_port := VPort, grader_port := GPort, initial_grader_pid := GPid} = State) ->
+    ValidCarat = pyra_control:rlvr_carat_valid_full_case(),
+    HostileCarats = pyra_control:rlvr_carat_hostile_cases(),
+    case run_carat_cases(GPort, [ValidCarat | HostileCarats], 0, 0, []) of
+        {error, Reason} ->
+            fail_rlvr_and_stop(State, Reason);
+        {ok, CValid, CHostile, CRewards} ->
+            ValidLean = pyra_control:verifier_valid_case(),
+            HostileLeans = pyra_control:rlvr_lean_hostile_cases(),
+            case run_lean_rlvr_cases(VPort, ValidLean, HostileLeans) of
+                {error, Reason} ->
+                    fail_rlvr_and_stop(State, Reason);
+                {ok, LValid, LHostile, LRewards} ->
+                    State1 = State#{
+                        carat_valid_passed => CValid,
+                        carat_hostile_rejected => CHostile,
+                        lean_valid_passed => LValid,
+                        lean_hostile_rejected => LHostile,
+                        rewards => CRewards ++ LRewards
+                    },
+                    GraderPidFile = pyra_control:config_grader_pid_file(Cfg),
+                    case GraderPidFile of
+                        <<>> ->
+                            finish_rlvr_episode(State1, true);
+                        _ ->
+                            ok = write_int_file(GraderPidFile, GPid),
+                            {noreply, State1}
+                    end
+            end
+    end.
+
+handle_rlvr_grader_respawn(#{cfg := Cfg} = State) ->
+    GraderBin = binary_to_list(pyra_control:config_grader_bin(Cfg)),
+    DatumRoot = binary_to_list(pyra_control:config_datum_root(Cfg)),
+    InitPid = maps:get(initial_grader_pid, State),
+    case spawn_grader(GraderBin, DatumRoot) of
+        {ok, GPort, FinalPid} when FinalPid =/= InitPid ->
+            State1 = State#{grader_port => GPort, final_grader_pid => FinalPid},
+            CheckCase = pyra_control:rlvr_carat_valid_check_case(),
+            case run_carat_case(GPort, CheckCase) of
+                {ok, _Reward} ->
+                    finish_rlvr_episode(State1, true);
+                {error, Reason} ->
+                    fail_rlvr_and_stop(State1, Reason)
+            end;
+        {ok, GPort, SamePid} ->
+            stop_grader_port(GPort, SamePid),
+            fail_rlvr_and_stop(State, <<"respawned carat-grader reused initial pid">>);
+        {error, Reason} ->
+            fail_rlvr_and_stop(State, Reason)
+    end.
+
+finish_rlvr_episode(#{cfg := Cfg, waiter := Waiter} = State, PostRespawnCaratOk) ->
+    case ping_spine_epoch() of
+        {error, Reason} ->
+            fail_rlvr_and_stop(State, Reason);
+        {ok, ActiveEpoch} ->
+            PyBin = binary_to_list(pyra_control:config_python_bin(Cfg)),
+            Sock = binary_to_list(pyra_control:config_socket(Cfg)),
+            RewardsCsv = lists:join(",", [format_reward(R) || R <- maps:get(rewards, State)]),
+            Args = [
+                "-m", "pyra.rlvr",
+                "--rewards", lists:flatten(RewardsCsv),
+                "--socket", Sock,
+                "--epoch", integer_to_list(ActiveEpoch),
+                "--cursor", "0",
+                "--seed-step", "0"
+            ],
+            case run_rlvr_worker(PyBin, Args, 60000) of
+                {error, Reason} ->
+                    fail_rlvr_and_stop(State, Reason);
+                ok ->
+                    case gen_server:call(?SPINE_NAME, {doorbell, pyra_control:query_committed_frame()}, 10000) of
+                        {ok, ReplyBytes} ->
+                            case pyra_control:decode_frame(ReplyBytes) of
+                                {ok, {doorbell_frame, op_ack, _Wid, _Flags, _Ep, Committed, _Cur, DigestBin}}
+                                        when Committed =:= 1 ->
+                                    ok = stop_verifier_port(maps:get(verifier_port, State), maps:get(verifier_pid, State)),
+                                    ok = stop_grader_port(maps:get(grader_port, State), maps:get(final_grader_pid, State)),
+                                    ok = gen_server:call(?SPINE_NAME, stop_spine, 15000),
+                                    Summary = #{
+                                        spine_pid => maps:get(spine_pid, State),
+                                        initial_grader_pid => maps:get(initial_grader_pid, State),
+                                        final_grader_pid => maps:get(final_grader_pid, State),
+                                        grader_restarts => maps:get(grader_restarts, State),
+                                        carat_valid_passed => maps:get(carat_valid_passed, State),
+                                        carat_hostile_rejected => maps:get(carat_hostile_rejected, State),
+                                        lean_valid_passed => maps:get(lean_valid_passed, State),
+                                        lean_hostile_rejected => maps:get(lean_hostile_rejected, State),
+                                        post_respawn_carat_ok => PostRespawnCaratOk,
+                                        spine_pong_ok => true,
+                                        rlvr_worker_ok => true,
+                                        committed_batches => Committed,
+                                        digest_hex => list_to_binary(bytes_to_hex(DigestBin))
+                                    },
+                                    JsonBin = iolist_to_binary(json:encode(Summary)),
+                                    Waiter ! {pyra_done, {ok, JsonBin}},
+                                    {stop, normal, State#{
+                                        verifier_port => undefined,
+                                        grader_port => undefined,
+                                        stopping => true
+                                    }};
+                                Other ->
+                                    fail_rlvr_and_stop(State, iolist_to_binary(io_lib:format("RLVR query mismatch: ~p", [Other])))
+                            end;
+                        {error, Err} ->
+                            fail_rlvr_and_stop(State, iolist_to_binary(io_lib:format("RLVR query failed: ~p", [Err])))
+                    end
+            end
+    end.
+
+fail_rlvr_and_stop(#{waiter := Waiter} = State, Reason) ->
+    _ = stop_verifier_port(maps:get(verifier_port, State), maps:get(verifier_pid, State)),
+    _ = stop_grader_port(maps:get(grader_port, State), maps:get(final_grader_pid, State)),
+    _ = catch gen_server:call(?SPINE_NAME, stop_spine, 15000),
+    Waiter ! {pyra_done, {error, Reason}},
+    {stop, normal, State#{
+        verifier_port => undefined,
+        grader_port => undefined,
+        stopping => true
+    }}.
+
 fail_and_stop(#{waiter := Waiter} = State, Reason) ->
     _ = catch gen_server:call(?SPINE_NAME, stop_spine, 15000),
     Waiter ! {pyra_done, {error, Reason}},
     {stop, normal, State#{worker_port => undefined, verifier_port => undefined, stopping => true}}.
 
 %% -------------------------------------------------------------------------
-%% Verifier OS Port & NDJSON helpers (with {noeol, Chunk} accumulation — F7)
+%% Carat grader & Lean verifier OS Port RPC helpers (F4, F7)
 %% -------------------------------------------------------------------------
+
+spawn_grader(GraderBin, DatumRoot) ->
+    Port = open_port(
+        {spawn_executable, GraderBin},
+        [{args, ["daemon", "--datum-root", DatumRoot]}, binary, exit_status, use_stdio, {line, 65536}]
+    ),
+    case erlang:port_info(Port, os_pid) of
+        {os_pid, OsPid} ->
+            {ok, Port, OsPid};
+        undefined ->
+            catch port_close(Port),
+            {error, <<"failed to obtain carat-grader os_pid">>}
+    end.
+
+stop_grader_port(undefined, _GPid) ->
+    ok;
+stop_grader_port(Port, GPid) ->
+    %% carat-grader exits 0 on EOF; send SIGTERM and wait for port exit (F4).
+    send_sigterm(GPid),
+    _ = wait_port_exit_timeout(Port, 5000),
+    ok.
+
+run_carat_cases(_Port, [], ValidCount, HostileCount, RewardsAcc) ->
+    {ok, ValidCount, HostileCount, lists:reverse(RewardsAcc)};
+run_carat_cases(Port, [Case | Rest], ValidCount, HostileCount, RewardsAcc) ->
+    case run_carat_case(Port, Case) of
+        {error, Reason} ->
+            {error, Reason};
+        {ok, Reward} ->
+            case pyra_control:carat_case_expect_pass(Case) of
+                true -> run_carat_cases(Port, Rest, ValidCount + 1, HostileCount, [Reward | RewardsAcc]);
+                false -> run_carat_cases(Port, Rest, ValidCount, HostileCount + 1, [Reward | RewardsAcc])
+            end
+    end.
+
+run_carat_case(Port, Case) ->
+    Id = pyra_control:carat_case_id(Case),
+    Mode = pyra_control:carat_case_mode(Case),
+    Base0 = #{
+        schema => <<"carat.grade.request/1">>,
+        id => Id,
+        module => pyra_control:carat_case_module(Case),
+        datum_header => pyra_control:carat_case_datum_header(Case),
+        candidate_c => pyra_control:carat_case_candidate_c(Case),
+        mode => Mode,
+        timeout_ms => 15000,
+        compile_timeout_ms => 60000,
+        wasm_fuel => pyra_control:carat_case_wasm_fuel(Case)
+    },
+    Base1 = maybe_put(reference_c, pyra_control:carat_case_reference_c(Case), Base0),
+    Base2 = maybe_put(wasm_test_c, pyra_control:carat_case_wasm_test_c(Case), Base1),
+    Req = maybe_put(expected_datum_hash, pyra_control:carat_case_expected_datum_hash(Case), Base2),
+    %% Outer timeout 90s to allow cold zig cc (~10s on Darwin, longer on 2-vCPU CI).
+    case port_json_rpc(Port, Req, 90000) of
+        {error, Reason} ->
+            {error, iolist_to_binary([Id, ": ", Reason])};
+        {ok, Resp} ->
+            ExpectVerdict = pyra_control:carat_case_expect_verdict(Case),
+            ExpectPass = pyra_control:carat_case_expect_pass(Case),
+            ExpectCode = pyra_control:carat_case_expect_code(Case),
+            ExpectAlt = pyra_control:carat_case_expect_alt_code(Case),
+            ExpectFuel = pyra_control:carat_case_expect_fuel_exhausted(Case),
+            GotVerdict = maps:get(<<"verdict">>, Resp, <<>>),
+            GotPass = maps:get(<<"passed">>, Resp, undefined),
+            GotReward = maps:get(<<"reward">>, Resp, undefined),
+            Diags = maps:get(<<"diagnostics">>, Resp, []),
+            WasmMap = maps:get(<<"wasm">>, Resp, #{}),
+            GotFuel = maps:get(<<"fuel_exhausted">>, WasmMap, false),
+            CodeOk = check_diag_code(Diags, ExpectCode, ExpectAlt),
+            RewardOk = case ExpectPass of
+                true -> GotReward == 1.0 orelse GotReward == 1;
+                false -> GotReward == 0.0 orelse GotReward == 0
+            end,
+            FuelOk = case ExpectFuel of
+                true -> GotFuel =:= true;
+                false -> true
+            end,
+            if
+                GotVerdict =:= ExpectVerdict, GotPass =:= ExpectPass, RewardOk, CodeOk, FuelOk ->
+                    {ok, case ExpectPass of true -> 1.0; false -> 0.0 end};
+                true ->
+                    {error, iolist_to_binary(io_lib:format("carat case ~s mismatch: ~p", [Id, Resp]))}
+            end
+    end.
+
+maybe_put(_Key, <<>>, Map) -> Map;
+maybe_put(Key, Val, Map) -> Map#{Key => Val}.
+
+check_diag_code(_Diags, <<>>, _Alt) -> true;
+check_diag_code(Diags, Code, Alt) ->
+    Codes = [maps:get(<<"code">>, D, <<>>) || D <- Diags, is_map(D)],
+    lists:member(Code, Codes) orelse (Alt =/= <<>> andalso lists:member(Alt, Codes)).
+
+run_lean_rlvr_cases(VPort, ValidCase, HostileCases) ->
+    case run_verifier_case(VPort, ValidCase) of
+        {ok, true} ->
+            case run_f2_cases(VPort, HostileCases, 0) of
+                {ok, Rejected} ->
+                    Rewards = [1.0 | lists:duplicate(Rejected, 0.0)],
+                    {ok, 1, Rejected, Rewards};
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {ok, false} ->
+            {error, <<"RLVR valid Lean theorem was rejected">>};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+run_rlvr_worker(PyBin, Args, TimeoutMs) ->
+    Port = open_port({spawn_executable, PyBin}, [{args, Args}, exit_status, use_stdio]),
+    Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
+    wait_worker_zero(Port, Deadline).
+
+wait_worker_zero(Port, Deadline) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Port, {data, _}} -> wait_worker_zero(Port, Deadline);
+        {Port, {exit_status, 0}} -> ok;
+        {Port, {exit_status, Code}} ->
+            {error, iolist_to_binary(io_lib:format("pyra.rlvr exited with status ~p", [Code]))}
+    after Remaining ->
+        catch port_close(Port),
+        {error, <<"pyra.rlvr worker timed out">>}
+    end.
+
+format_reward(R) when R >= 1.0 -> "1.0";
+format_reward(_) -> "0.0".
 
 spawn_verifier(VerifierBin) ->
     Port = open_port(
@@ -490,7 +827,7 @@ await_verifier_ready_loop(Port, Deadline) ->
     end.
 
 run_pre_kill_checks(Port, ExpectedPid) ->
-    case verifier_rpc(Port, #{op => <<"ping">>, id => 1}, 10000) of
+    case port_json_rpc(Port, #{op => <<"ping">>, id => 1}, 10000) of
         {ok, #{<<"ok">> := true, <<"op">> := <<"pong">>, <<"pid">> := ExpectedPid}} ->
             case run_verifier_case(Port, pyra_control:verifier_valid_case()) of
                 {ok, true} ->
@@ -508,7 +845,7 @@ run_pre_kill_checks(Port, ExpectedPid) ->
     end.
 
 run_post_respawn_checks(Port, ExpectedPid) ->
-    case verifier_rpc(Port, #{op => <<"ping">>, id => 2}, 10000) of
+    case port_json_rpc(Port, #{op => <<"ping">>, id => 2}, 10000) of
         {ok, #{<<"ok">> := true, <<"op">> := <<"pong">>, <<"pid">> := ExpectedPid}} ->
             case run_verifier_case(Port, pyra_control:verifier_valid_case()) of
                 {ok, true} ->
@@ -546,14 +883,14 @@ run_verifier_case(Port, Case) ->
         name => pyra_control:case_name(Case),
         code => pyra_control:case_code(Case)
     },
-    case verifier_rpc(Port, Payload, 15000) of
+    case port_json_rpc(Port, Payload, 15000) of
         {ok, #{<<"ok">> := OkBool}} when is_boolean(OkBool) ->
             {ok, OkBool};
         Other ->
             {error, iolist_to_binary(io_lib:format("bad verifier verdict: ~p", [Other]))}
     end.
 
-verifier_rpc(Port, Map, TimeoutMs) ->
+port_json_rpc(Port, Map, TimeoutMs) ->
     Line = [json:encode(Map), $\n],
     true = port_command(Port, Line),
     Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
@@ -563,7 +900,7 @@ verifier_rpc(Port, Map, TimeoutMs) ->
                 {ok, json:decode(RespBin)}
             catch
                 _:Err ->
-                    {error, iolist_to_binary(io_lib:format("verifier JSON decode failed: ~p", [Err]))}
+                    {error, iolist_to_binary(io_lib:format("JSON decode failed: ~p", [Err]))}
             end;
         {error, Reason} ->
             {error, Reason}
@@ -597,6 +934,20 @@ recv_port_line(Port, Acc, Deadline) ->
 %% -------------------------------------------------------------------------
 %% Thin OS/network/file helpers
 %% -------------------------------------------------------------------------
+
+ping_spine_ok() ->
+    case ping_spine_epoch() of
+        {ok, _} -> true;
+        _ -> false
+    end.
+
+ping_spine_epoch() ->
+    case gen_server:call(?SPINE_NAME, {doorbell, pyra_control:ping_frame()}, 10000) of
+        {ok, ReplyBytes} ->
+            pyra_control:on_ping_reply(ReplyBytes);
+        {error, Err} ->
+            {error, iolist_to_binary(io_lib:format("spine ping failed: ~p", [Err]))}
+    end.
 
 await_spine_ready(Port, ExpectedSockBin, TimeoutMs) ->
     Deadline = erlang:monotonic_time(millisecond) + TimeoutMs,
