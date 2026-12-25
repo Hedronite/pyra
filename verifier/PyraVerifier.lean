@@ -32,7 +32,6 @@ def allowedDeclBodyKinds : List Name := [
   `Lean.Parser.Command.theorem,
   `Lean.Parser.Command.lemma,
   `Lean.Parser.Command.definition,
-  `Lean.Parser.Command.example,
   `Lean.Parser.Command.abbrev,
   `Lean.Parser.Command.structure,
   `Lean.Parser.Command.inductive
@@ -44,12 +43,15 @@ def forbiddenAtoms : List String := [
   "meta", "extern", "implemented_by", "export_name",
   "initialize", "builtin_initialize", "syntax", "macro",
   "macro_rules", "elab", "elab_rules", "local", "attribute",
-  "native_decide"
+  "native_decide", "run_tac", "by_elab", "run_cmd", "run_meta",
+  "unsafeCast", "unsafeBaseIO", "unsafeIO"
 ]
 
 def forbiddenIdents : List String := [
   "implemented_by", "extern", "export_name",
   "initialize", "builtin_initialize", "native_decide",
+  "run_tac", "by_elab", "run_cmd", "run_meta",
+  "unsafeCast", "unsafeBaseIO", "unsafeIO",
   "Lean.ofReduceBool", "ofReduceBool",
   "Lean.trustCompiler", "trustCompiler", "sorryAx"
 ]
@@ -59,6 +61,7 @@ def forbiddenSyntaxKinds : List Name := [
   `Lean.Parser.Command.opaque,
   `Lean.Parser.Command.unsafe,
   `Lean.Parser.Command.partial,
+  `Lean.Parser.Command.example,
   `Lean.Parser.Command.set_option,
   `Lean.Parser.Command.eval,
   `Lean.Parser.Command.check,
@@ -72,9 +75,13 @@ def forbiddenSyntaxKinds : List Name := [
   `Lean.Parser.Command.elab,
   `Lean.Parser.Command.elab_rules,
   `Lean.Parser.Command.attribute,
+  `Lean.Parser.Command.runCmd,
+  `Lean.Parser.Command.runMeta,
   `Lean.Parser.Term.attributes,
   `Lean.Parser.Term.attrInstance,
+  `Lean.Parser.Term.byElab,
   `Lean.Parser.Tactic.nativeDecide,
+  `Lean.Parser.Tactic.runTac,
   `Lean.Parser.Module.import
 ]
 
@@ -255,15 +262,19 @@ def checkSource (baseEnv : Environment) (name code : String) (maxHeartbeats : Na
       for (n, _) in nextCmdState.env.constants.map₂.toList do
         if !beforeNames.contains n then
           addedNames := addedNames.push n
-      match hasUnsafeOrPartialDecl nextCmdState.env addedNames with
-      | some reason =>
+      if addedNames.isEmpty then
         ok := false
-        errMsg := reason
-      | none =>
-        badAxioms ← checkAxioms nextCmdState.env addedNames
-        if !badAxioms.isEmpty then
+        errMsg := "declaration produced no kernel constant"
+      else
+        match hasUnsafeOrPartialDecl nextCmdState.env addedNames with
+        | some reason =>
           ok := false
-          errMsg := s!"disallowed axioms: {badAxioms.toList}"
+          errMsg := reason
+        | none =>
+          badAxioms ← checkAxioms nextCmdState.env addedNames
+          if !badAxioms.isEmpty then
+            ok := false
+            errMsg := s!"disallowed axioms: {badAxioms.toList}"
   let t1 ← IO.monoNanosNow
   return (ok, errMsg, badAxioms, (t1 - t0) / 1000)
 

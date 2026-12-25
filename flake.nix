@@ -824,6 +824,10 @@ try:
         ("ill_typed", "theorem t_bad (a b : Nat) : a + b = b + a := Nat.zero", 50000, "Type mismatch"),
         ("heartbeat", "theorem t_hb : (List.range 2000).length = 2000 := by decide", 5, "heartbeats"),
         ("oversize", "theorem t_big : True := trivial -- " + ("a" * 66000), 50000, "65536"),
+        ("example_sorry", "example : 1 + 1 = 3 := by sorry", 50000, "security policy"),
+        ("by_elab", "theorem t_el : True := by_elab pure (Lean.mkConst `True.intro)", 50000, "security policy"),
+        ("run_tac", "theorem t_rt : True := by run_tac do pure ()", 50000, "security policy"),
+        ("unsafe_cast", "def t_uc : Nat := unsafeCast true", 50000, "security policy"),
     ]
     for idx, (label, code, hb, needle) in enumerate(bad_cases):
         r, _ = req({"op": "check_source", "id": 400 + idx, "name": f"bad_{label}", "code": code, "max_heartbeats": hb})
