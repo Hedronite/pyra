@@ -54,6 +54,16 @@ jobs:
             exit 1
           fi
           echo "pyra-control is NIF-free ($ctrl)"
+      - name: pyra-spine has no libleanshared linkage
+        run: |
+          spine=$(nix build --no-link --print-out-paths .#packages.x86_64-linux.pyra-spine)
+          deps=$(ldd "$spine/bin/pyra-spine")
+          echo "$deps"
+          if printf '%s\n' "$deps" | grep -qi 'libleanshared'; then
+            echo "::error::libleanshared is linked into pyra-spine" >&2
+            exit 1
+          fi
+          echo "pyra-spine has zero libleanshared linkage"
       - name: Run the product (network-free)
         run: nix run .#
       - name: Import inside the declared env

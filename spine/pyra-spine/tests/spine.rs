@@ -195,11 +195,16 @@ fn a_reader_racing_a_writer_never_sees_a_moved_epoch_go_unnoticed() {
     // that has been reached, and its fields are a shape the writer published.
     let arena = Arc::new(fresh());
     let done = Arc::new(AtomicBool::new(false));
+    let reader_ready = Arc::new(AtomicBool::new(false));
 
     let writer = {
         let arena = Arc::clone(&arena);
         let done = Arc::clone(&done);
+        let reader_ready = Arc::clone(&reader_ready);
         std::thread::spawn(move || {
+            while !reader_ready.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
             for i in 1..=20_000u32 {
                 let spec = LeaseSpec {
                     arena_offset: pyra_spine::DATA_OFFSET as u64,
@@ -214,6 +219,7 @@ fn a_reader_racing_a_writer_never_sees_a_moved_epoch_go_unnoticed() {
     };
 
     let mut seen = 0u64;
+    reader_ready.store(true, Ordering::Release);
     while !done.load(Ordering::Acquire) {
         if let Some(snap) = arena.snapshot(SLOT) {
             // Every accepted read has a well-formed, in-range descriptor.
