@@ -661,8 +661,8 @@ PYEOF
               verifierPackages.${system}.pyra-verifier
               pkgs.python3
               pkgs.coreutils
-            ] ++ lib.optional pkgs.stdenv.isDarwin pkgs.darwin.cctools
-              ++ lib.optional pkgs.stdenv.isLinux pkgs.glibc.bin;
+            ] ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.darwin.cctools
+              ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.glibc.bin;
           } ''
             set -euo pipefail
             CTRL="${controlPackages.${system}.pyra-control}"
@@ -678,7 +678,7 @@ PYEOF
             fi
 
             # (b) Zero libleanshared linkage in pyra-spine.
-            ${if pkgs.stdenv.isDarwin then ''
+            ${if pkgs.stdenv.hostPlatform.isDarwin then ''
               deps=$(otool -L "$SPINE/bin/pyra-spine")
             '' else ''
               deps=$(ldd "$SPINE/bin/pyra-spine")

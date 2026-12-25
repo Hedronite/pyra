@@ -196,23 +196,33 @@ fn a_reader_racing_a_writer_never_sees_a_moved_epoch_go_unnoticed() {
     let arena = Arc::new(fresh());
     let done = Arc::new(AtomicBool::new(false));
     let reader_ready = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let writer = {
         let arena = Arc::clone(&arena);
         let done = Arc::clone(&done);
         let reader_ready = Arc::clone(&reader_ready);
+        let observed = Arc::clone(&observed);
         std::thread::spawn(move || {
             while !reader_ready.load(Ordering::Acquire) {
                 std::thread::yield_now();
             }
-            for i in 1..=20_000u32 {
+            let mut publishes = 0u32;
+            while publishes < 20_000 || observed.load(Ordering::Acquire) == 0 {
+                publishes += 1;
                 let spec = LeaseSpec {
                     arena_offset: pyra_spine::DATA_OFFSET as u64,
                     ndim: 1,
                     dtype_bytes: 4,
-                    shape: [i64::from((i % 4096) + 1), 0, 0, 0, 0, 0, 0, 0],
+                    shape: [i64::from((publishes % 4096) + 1), 0, 0, 0, 0, 0, 0, 0],
                 };
                 let _ = arena.publish(SLOT, spec);
+                if publishes % 256 == 0 {
+                    std::thread::yield_now();
+                }
+                if publishes >= 5_000_000 {
+                    break;
+                }
             }
             done.store(true, Ordering::Release);
         })
@@ -231,6 +241,7 @@ fn a_reader_racing_a_writer_never_sees_a_moved_epoch_go_unnoticed() {
             assert!(snap.byte_len <= arena.capacity() as u64);
             assert!(snap.epoch >= 1);
             seen += 1;
+            observed.fetch_add(1, Ordering::Release);
         }
     }
     writer.join().expect("writer");
