@@ -1,9 +1,10 @@
 //// Pyra PID 1 OTP 28 control plane (zero NIFs, zero Hex dependencies).
 ////
 //// Owns all typed domain models, exact 32-byte big-endian doorbell framing,
-//// CLI parsing/validation, and WorkloadCoordinator state transitions.
+//// CLI parsing/validation, WorkloadCoordinator state transitions, and
+//// VerifierMonitor chaos/recovery policies.
 //// Thin OTP 28 glue (supervisor, gen_server, OS ports, gen_tcp AF_UNIX,
-//// file I/O, json:encode) lives in `pyra_control_ffi.erl`.
+//// file I/O, json:encode/decode) lives in `pyra_control_ffi.erl`.
 
 pub type OptStr {
   NoStr
@@ -13,6 +14,11 @@ pub type OptStr {
 pub type OptInt {
   NoInt
   SomeInt(Int)
+}
+
+pub type RunMode {
+  ModeWorkload
+  ModeVerifierChaos
 }
 
 pub type DoorbellOp {
@@ -156,11 +162,14 @@ pub fn on_ping_reply(bytes: BitArray) -> Result(Int, String) {
 
 pub type ControlConfig {
   ControlConfig(
+    mode: RunMode,
     socket: OptStr,
     total_batches: OptInt,
     spine_bin: OptStr,
     python_bin: OptStr,
+    verifier_bin: OptStr,
     spine_pid_file: OptStr,
+    verifier_pid_file: OptStr,
     pause_on_cursor: OptInt,
     ready_file: OptStr,
     pause_ms: OptInt,
@@ -172,11 +181,14 @@ pub type ControlConfig {
 
 pub fn default_config() -> ControlConfig {
   ControlConfig(
+    mode: ModeWorkload,
     socket: NoStr,
     total_batches: NoInt,
     spine_bin: NoStr,
     python_bin: NoStr,
+    verifier_bin: NoStr,
     spine_pid_file: NoStr,
+    verifier_pid_file: NoStr,
     pause_on_cursor: NoInt,
     ready_file: NoStr,
     pause_ms: NoInt,
@@ -196,6 +208,11 @@ fn parse_args_loop(
 ) -> Result(ControlConfig, String) {
   case args {
     [] -> Ok(cfg)
+    ["--mode", "workload", ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, mode: ModeWorkload))
+    ["--mode", "verifier-chaos", ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, mode: ModeVerifierChaos))
+    ["--mode", val, ..] -> Error("unknown --mode value: " <> val)
     ["--socket", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, socket: SomeStr(val)))
     ["--total-batches", val, ..rest] ->
@@ -208,8 +225,15 @@ fn parse_args_loop(
       parse_args_loop(rest, ControlConfig(..cfg, spine_bin: SomeStr(val)))
     ["--python-bin", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, python_bin: SomeStr(val)))
+    ["--verifier-bin", val, ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, verifier_bin: SomeStr(val)))
     ["--spine-pid-file", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, spine_pid_file: SomeStr(val)))
+    ["--verifier-pid-file", val, ..rest] ->
+      parse_args_loop(
+        rest,
+        ControlConfig(..cfg, verifier_pid_file: SomeStr(val)),
+      )
     ["--pause-on-cursor", val, ..rest] ->
       case parse_int(val) {
         Ok(n) ->
@@ -242,36 +266,56 @@ fn parse_args_loop(
 }
 
 pub fn validate_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
-  case cfg.socket, cfg.total_batches {
-    NoStr, _ -> Error("missing required --socket")
-    _, NoInt -> Error("missing required --total-batches")
-    SomeStr(sock), SomeInt(total) -> {
+  case cfg.socket {
+    NoStr -> Error("missing required --socket")
+    SomeStr(sock) ->
       case string_byte_size(sock) > 103 {
         True -> Error("socket path exceeds 103 bytes")
         False ->
-          case total < 0 {
-            True -> Error("--total-batches must be >= 0")
-            False ->
-              case
-                resolve_bin(cfg.spine_bin, "PYRA_SPINE_BIN", "pyra-spine"),
-                resolve_bin(cfg.python_bin, "PYRA_PYTHON_BIN", "python3")
-              {
-                Ok(sb), Ok(pb) ->
-                  Ok(ControlConfig(
-                    ..cfg,
-                    spine_bin: SomeStr(sb),
-                    python_bin: SomeStr(pb),
-                  ))
-                Error(msg), _ -> Error(msg)
-                _, Error(msg) -> Error(msg)
+          case resolve_bin(cfg.spine_bin, "PYRA_SPINE_BIN", "pyra-spine") {
+            Error(msg) -> Error(msg)
+            Ok(sb) ->
+              case cfg.mode {
+                ModeWorkload ->
+                  validate_workload_config(ControlConfig(..cfg, spine_bin: SomeStr(sb)))
+                ModeVerifierChaos ->
+                  validate_verifier_config(ControlConfig(..cfg, spine_bin: SomeStr(sb)))
               }
           }
       }
-    }
+  }
+}
+
+fn validate_workload_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
+  case cfg.total_batches {
+    NoInt -> Error("missing required --total-batches")
+    SomeInt(total) ->
+      case total < 0 {
+        True -> Error("--total-batches must be >= 0")
+        False ->
+          case resolve_bin(cfg.python_bin, "PYRA_PYTHON_BIN", "python3") {
+            Ok(pb) -> Ok(ControlConfig(..cfg, python_bin: SomeStr(pb)))
+            Error(msg) -> Error(msg)
+          }
+      }
+  }
+}
+
+fn validate_verifier_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
+  case resolve_bin(cfg.verifier_bin, "PYRA_VERIFIER_BIN", "pyra-verifier") {
+    Ok(vb) -> Ok(ControlConfig(..cfg, verifier_bin: SomeStr(vb)))
+    Error(msg) -> Error(msg)
   }
 }
 
 // Config accessors so Erlang glue never depends on Gleam record tuple layout.
+pub fn config_is_verifier_chaos(cfg: ControlConfig) -> Bool {
+  case cfg.mode {
+    ModeVerifierChaos -> True
+    ModeWorkload -> False
+  }
+}
+
 pub fn config_socket(cfg: ControlConfig) -> String {
   opt_str_or(cfg.socket, "")
 }
@@ -284,8 +328,16 @@ pub fn config_python_bin(cfg: ControlConfig) -> String {
   opt_str_or(cfg.python_bin, "")
 }
 
+pub fn config_verifier_bin(cfg: ControlConfig) -> String {
+  opt_str_or(cfg.verifier_bin, "")
+}
+
 pub fn config_spine_pid_file(cfg: ControlConfig) -> String {
   opt_str_or(cfg.spine_pid_file, "")
+}
+
+pub fn config_verifier_pid_file(cfg: ControlConfig) -> String {
+  opt_str_or(cfg.verifier_pid_file, "")
 }
 
 pub fn config_fenced_file(cfg: ControlConfig) -> String {
@@ -303,10 +355,122 @@ pub fn config_total_batches(cfg: ControlConfig) -> Int {
   }
 }
 
+pub fn config_max_restarts(cfg: ControlConfig) -> Int {
+  cfg.max_restarts
+}
+
 fn opt_str_or(opt: OptStr, default: String) -> String {
   case opt {
     SomeStr(s) -> s
     NoStr -> default
+  }
+}
+
+pub type VerifierCase {
+  VerifierCase(id: Int, name: String, code: String, expect_ok: Bool)
+}
+
+pub fn case_id(c: VerifierCase) -> Int {
+  c.id
+}
+
+pub fn case_name(c: VerifierCase) -> String {
+  c.name
+}
+
+pub fn case_code(c: VerifierCase) -> String {
+  c.code
+}
+
+pub fn case_expect_ok(c: VerifierCase) -> Bool {
+  c.expect_ok
+}
+
+pub fn verifier_valid_case() -> VerifierCase {
+  VerifierCase(
+    id: 10,
+    name: "t_shard_ok",
+    code: "theorem t_shard_ok (n r i : Nat) (h : i < n) : PyraSpecs.Sharding.shardDecode n (PyraSpecs.Sharding.shardEncode n r i) = (r, i) := PyraSpecs.Sharding.shardDecode_encode n r i h",
+    expect_ok: True,
+  )
+}
+
+pub fn verifier_sorry_case() -> VerifierCase {
+  VerifierCase(
+    id: 20,
+    name: "t_post_sorry",
+    code: "theorem t_post_sorry : 1 + 1 = 2 := by sorry",
+    expect_ok: False,
+  )
+}
+
+pub fn verifier_f2_cases() -> List(VerifierCase) {
+  [
+    VerifierCase(
+      id: 101,
+      name: "f2_sorry",
+      code: "theorem f2_sorry : 1 + 1 = 2 := by sorry",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 102,
+      name: "f2_custom_axiom",
+      code: "axiom cheat : ∀ P : Prop, P",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 103,
+      name: "f2_eval",
+      code: "#eval 1 + 1",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 104,
+      name: "f2_set_option",
+      code: "set_option maxHeartbeats 0",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 105,
+      name: "f2_native_decide",
+      code: "theorem f2_nd : 1 + 1 = 2 := by native_decide",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 106,
+      name: "f2_example_sorry",
+      code: "example : 1 + 1 = 3 := by sorry",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 107,
+      name: "f2_by_elab",
+      code: "theorem f2_el : True := by_elab pure (Lean.mkConst `True.intro)",
+      expect_ok: False,
+    ),
+    VerifierCase(
+      id: 108,
+      name: "f2_run_tac",
+      code: "theorem f2_rt : True := by run_tac do pure ()",
+      expect_ok: False,
+    ),
+  ]
+}
+
+pub fn on_verifier_exit(
+  restarts: Int,
+  max_restarts: Int,
+  exit_status: Int,
+) -> Result(Int, String) {
+  let next_restarts = restarts + 1
+  case next_restarts > max_restarts {
+    True ->
+      Error(
+        "verifier max restarts exceeded (last exit="
+        <> int_to_string(exit_status)
+        <> ")",
+      )
+    False -> Ok(next_restarts)
   }
 }
 
@@ -456,7 +620,7 @@ pub fn on_query_reply(st: CoordState, frame_bytes: BitArray) -> CoordDecision {
 }
 
 /// Build the argv list for spawning `pyra.worker`.
-/// Optional one-shot chaos pause flags are included ONLY when `use_chaos` is True.
+/// Optional one-shot chaos pause flags are included ONLY when `attempt == 0`.
 pub fn worker_args(st: CoordState) -> List(String) {
   let base = [
     "-m",

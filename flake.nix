@@ -654,6 +654,120 @@ PYEOF
           inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard carat-pyra-ring;
           inherit (rustPackages.${system}) pyra-spine-test pyra-dlpack-torch;
           pyra-m2-chaos = pyraM2Chaos;
+          pyra-m3-verifier = pkgs.runCommand "pyra-m3-verifier" {
+            nativeBuildInputs = [
+              controlPackages.${system}.pyra-control
+              rustPackages.${system}.pyra-spine
+              verifierPackages.${system}.pyra-verifier
+              pkgs.python3
+              pkgs.coreutils
+            ] ++ lib.optional pkgs.stdenv.isDarwin pkgs.darwin.cctools
+              ++ lib.optional pkgs.stdenv.isLinux pkgs.glibc.bin;
+          } ''
+            set -euo pipefail
+            CTRL="${controlPackages.${system}.pyra-control}"
+            SPINE="${rustPackages.${system}.pyra-spine}"
+            VERIFIER="${verifierPackages.${system}.pyra-verifier}"
+
+            # (a) Zero NIF shared libraries in pyra-control.
+            nifs=$(find "$CTRL" \( -name '*.so' -o -name '*.dylib' \))
+            if [ -n "$nifs" ]; then
+              echo "ERROR: NIF binaries found in pyra-control:" >&2
+              echo "$nifs" >&2
+              exit 1
+            fi
+
+            # (b) Zero libleanshared linkage in pyra-spine.
+            ${if pkgs.stdenv.isDarwin then ''
+              deps=$(otool -L "$SPINE/bin/pyra-spine")
+            '' else ''
+              deps=$(ldd "$SPINE/bin/pyra-spine")
+            ''}
+            echo "$deps"
+            if printf '%s\n' "$deps" | grep -qi 'libleanshared'; then
+              echo "ERROR: libleanshared linked into pyra-spine" >&2
+              exit 1
+            fi
+
+            # (c) Live SIGKILL chaos on pyra-verifier under Gleam OTP supervision.
+            python3 - << 'PYEOF'
+import json, os, signal, subprocess, time
+
+CTRL = "${controlPackages.${system}.pyra-control}/bin/pyra-control"
+SPINE = "${rustPackages.${system}.pyra-spine}/bin/pyra-spine"
+VERIFIER = "${verifierPackages.${system}.pyra-verifier}/bin/pyra-verifier"
+TMP = os.environ["TMPDIR"]
+
+sock = os.path.join(TMP, "v.sock")
+assert len(sock) <= 103, f"socket path too long: {len(sock)}"
+spine_pid_file = os.path.join(TMP, "spine.pid")
+verifier_pid_file = os.path.join(TMP, "verifier.pid")
+
+def wait_for_int(path, timeout=20.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(path):
+            txt = open(path).read().strip()
+            if txt:
+                return int(txt)
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+proc = subprocess.Popen(
+    [CTRL, "--mode", "verifier-chaos",
+     "--socket", sock,
+     "--spine-bin", SPINE,
+     "--verifier-bin", VERIFIER,
+     "--spine-pid-file", spine_pid_file,
+     "--verifier-pid-file", verifier_pid_file],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    spine_pid = wait_for_int(spine_pid_file)
+    init_vpid = wait_for_int(verifier_pid_file)
+    os.kill(spine_pid, 0)
+    os.kill(init_vpid, 0)
+    os.kill(init_vpid, signal.SIGKILL)
+    out, err = proc.communicate(timeout=45)
+    assert proc.returncode == 0, f"rc={proc.returncode} out={out!r} err={err!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+
+lines = [ln for ln in out.splitlines() if ln.strip()]
+assert len(lines) == 1, f"expected 1 JSON line, got out={out!r} err={err!r}"
+summary = json.loads(lines[0])
+assert summary["spine_pid"] == spine_pid, (summary, spine_pid)
+assert summary["initial_verifier_pid"] == init_vpid, (summary, init_vpid)
+assert summary["final_verifier_pid"] != init_vpid, summary
+assert summary["verifier_restarts"] >= 1, summary
+assert summary["pre_kill_valid_ok"] is True, summary
+assert summary["pre_kill_f2_rejected"] >= 8, summary
+assert summary["post_respawn_valid_ok"] is True, summary
+assert summary["post_respawn_sorry_rejected"] is True, summary
+assert summary["spine_pong_ok"] is True, summary
+assert not os.path.exists(sock), "v.sock leaked after exit"
+
+# Strictly deterministic output so --rebuild is bit-for-bit reproducible.
+with open(os.environ["out"], "w") as f:
+    json.dump({
+        "ok": True,
+        "pre_kill_f2_rejected": summary["pre_kill_f2_rejected"],
+        "pre_kill_valid_ok": True,
+        "post_respawn_valid_ok": True,
+        "post_respawn_sorry_rejected": True,
+        "spine_pong_ok": True,
+        "spine_survived": True,
+        "verifier_restarted": True,
+        "zero_libleanshared": True,
+        "zero_nifs": True,
+    }, f, sort_keys=True)
+    f.write("\n")
+PYEOF
+          '';
           pyra-specs = pkgs.runCommand "pyra-specs-check" {
             nativeBuildInputs = [
               pkgs.lean4
