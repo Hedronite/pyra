@@ -267,7 +267,7 @@ fn read_frame_with_shutdown<F: Fn() -> bool>(
     let mut buf = [0u8; FRAME_SIZE];
     let mut offset = 0usize;
     while offset < FRAME_SIZE {
-        if offset == 0 && should_stop() {
+        if should_stop() {
             return Ok(None);
         }
         match stream.read(&mut buf[offset..]) {
@@ -283,7 +283,7 @@ fn read_frame_with_shutdown<F: Fn() -> bool>(
             Ok(n) => offset += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                if offset == 0 && should_stop() {
+                if should_stop() {
                     return Ok(None);
                 }
                 continue;
@@ -324,10 +324,11 @@ pub fn serve_with_shutdown<F>(
 where
     F: Fn() -> bool + Copy + Send + 'static,
 {
-    let mut workers = Vec::new();
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     while !should_stop() {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                workers.retain(|h| !h.is_finished());
                 let st = Arc::clone(&state);
                 workers.push(thread::spawn(move || handle_client(stream, st, should_stop)));
             }

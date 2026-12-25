@@ -272,3 +272,43 @@ fn uds_concurrent_multi_client_and_abrupt_disconnect_survival() {
     thread::sleep(Duration::from_millis(10));
     assert!(!sock_path.exists());
 }
+
+#[test]
+fn stalled_partial_frame_client_does_not_block_shutdown() {
+    let sock_path = short_sock_path("stall");
+    let state = Arc::new(Mutex::new(
+        SpineState::new(DEFAULT_SLOTS, DEFAULT_ARENA_BYTES).expect("init state"),
+    ));
+    let (listener, guard) = prepare_and_bind(&sock_path).expect("bind");
+
+    static STOP_STALLED: AtomicBool = AtomicBool::new(false);
+    STOP_STALLED.store(false, Ordering::Release);
+    fn should_stop_stalled() -> bool {
+        STOP_STALLED.load(Ordering::Acquire)
+    }
+
+    let srv_state = Arc::clone(&state);
+    let server = thread::spawn(move || {
+        serve_with_shutdown(listener, srv_state, should_stop_stalled).expect("serve");
+        drop(guard);
+    });
+
+    // Hold a client connection open with an incomplete 3-byte frame while signaling shutdown.
+    let mut stalled = UnixStream::connect(&sock_path).expect("connect stalled");
+    use std::io::Write;
+    stalled.write_all(&[OP_PING, 0, 0]).expect("partial write");
+    stalled.flush().expect("flush partial write");
+    thread::sleep(Duration::from_millis(30));
+
+    STOP_STALLED.store(true, Ordering::Release);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        server.join().expect("server thread");
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("server must shut down even with a stalled partial-frame client");
+    waiter.join().expect("waiter thread");
+    assert!(!sock_path.exists(), "socket must be unlinked on shutdown");
+    drop(stalled);
+}
