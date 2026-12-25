@@ -44,6 +44,20 @@ jobs:
             fi
             echo "$datum output and derivation closures are bun-free"
           done
+      - name: carat-grader closure has no bun
+        run: |
+          bun_pat='[-/]bun(-|$)'
+          ref='github:Hedronite/carat/26d33601a161fbc1a2fa540b358b197f550f5250#packages.x86_64-linux.carat-grader'
+          out_path=$(nix build --no-link --print-out-paths "$ref")
+          out=$(nix path-info -r "$out_path")
+          drv=$(nix path-info --derivation "$ref")
+          drvout=$(nix path-info -r "$drv")
+          if printf '%s\n%s\n' "$out" "$drvout" | grep -qiE "$bun_pat"; then
+            echo "::error::bun is in the carat-grader closure" >&2
+            printf '%s\n%s\n' "$out" "$drvout" | grep -iE "$bun_pat" >&2
+            exit 1
+          fi
+          echo "carat-grader output and derivation closures are bun-free"
       - name: pyra-control has no NIF shared libraries
         run: |
           ctrl=$(nix build --no-link --print-out-paths .#packages.x86_64-linux.pyra-control)

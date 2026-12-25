@@ -1,4 +1,4 @@
-"""Tiny closed-world example. The product is `nix run`; this module is the payload.
+"""Tiny closed-world example plus the `@pyra.*` SDK surface.
 
 Pyra was formerly python-gate. ``import python_gate`` remains as an alias.
 """
@@ -7,6 +7,35 @@ from importlib.metadata import version
 
 from rich.console import Console
 from rich.table import Table
+
+from .sdk import KernelMeta, PyraArenaView, TaskMeta, rlvr_kernel, task
+from .specs import (
+    collective_peer,
+    mix_combine,
+    rng_key,
+    shard_decode,
+    shard_encode,
+    split_mix64,
+    verify_tables,
+)
+
+__all__ = [
+    "KernelMeta",
+    "PyraArenaView",
+    "TaskMeta",
+    "collective_peer",
+    "greet",
+    "main",
+    "mix_combine",
+    "rlvr_kernel",
+    "rng_key",
+    "shard_decode",
+    "shard_encode",
+    "split_mix64",
+    "square",
+    "task",
+    "verify_tables",
+]
 
 
 def square(n: int) -> int:
