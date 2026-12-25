@@ -257,6 +257,61 @@
         )
       );
 
+      # Isolated Lean 4 4.35.0 specs, pure KernelGate, and static tables.json.
+      # pkgs.lean4 stays strictly inside specsPackages (never in commonArgs,
+      # devShells.default, pyra-spine, pyra-control, or Carat datums).
+      specsPackages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          pyra-specs = pkgs.stdenv.mkDerivation {
+            pname = "pyra-specs";
+            version = "0.1.0";
+            src = ./specs;
+            nativeBuildInputs = [
+              pkgs.lean4
+              pkgs.makeWrapper
+            ];
+            buildPhase = ''
+              runHook preBuild
+              export HOME=$TMPDIR/home
+              mkdir -p "$HOME" build/PyraSpecs
+              PREFIX=$(lean --print-prefix)
+              LIBDIR=$(lean --print-libdir)
+              export LEAN_SYSROOT="$PREFIX"
+              export LEAN_PATH="$PWD/build:$LIBDIR"
+
+              lean -o build/PyraSpecs/Sharding.olean -c build/Sharding.c PyraSpecs/Sharding.lean
+              lean -o build/PyraSpecs/RngTree.olean -c build/RngTree.c PyraSpecs/RngTree.lean
+
+              lean -c build/EmitTables.c PyraSpecs/EmitTables.lean
+              leanc -O2 -o build/emit_tables build/Sharding.c build/RngTree.c build/EmitTables.c
+              ./build/emit_tables > build/tables.json
+
+              lean -c build/KernelGate.c PyraSpecs/KernelGate.lean
+              leanc -O2 -o build/pyra-kernel-gate build/KernelGate.c -lleanshared -Wl,-rpath,"$LIBDIR"
+              ./build/pyra-kernel-gate PyraSpecs.Sharding PyraSpecs.RngTree
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              LIBDIR=$(lean --print-libdir)
+              mkdir -p "$out/lib/lean/PyraSpecs" "$out/share/pyra" "$out/bin"
+              cp build/PyraSpecs/Sharding.olean "$out/lib/lean/PyraSpecs/"
+              cp build/PyraSpecs/RngTree.olean "$out/lib/lean/PyraSpecs/"
+              cp build/tables.json "$out/share/pyra/tables.json"
+              cp build/pyra-kernel-gate "$out/bin/pyra-kernel-gate"
+              wrapProgram "$out/bin/pyra-kernel-gate" \
+                --set-default LEAN_SYSROOT "${pkgs.lean4}" \
+                --set-default LEAN_PATH "$out/lib/lean:$LIBDIR"
+              runHook postInstall
+            '';
+          };
+        }
+      );
+
       # Zero-NIF, zero-Hex-dependency Gleam PID 1 OTP 28 supervision tree.
       controlPackages = forAllSystems (
         system:
@@ -343,6 +398,7 @@
         // {
           inherit (rustPackages.${system}) pyra-spine pyra-py pyra-native;
           inherit (controlPackages.${system}) pyra-control;
+          inherit (specsPackages.${system}) pyra-specs;
         }
       );
 
@@ -553,6 +609,61 @@ PYEOF
           inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard carat-pyra-ring;
           inherit (rustPackages.${system}) pyra-spine-test pyra-dlpack-torch;
           pyra-m2-chaos = pyraM2Chaos;
+          pyra-specs = pkgs.runCommand "pyra-specs-check" {
+            nativeBuildInputs = [
+              pkgs.lean4
+              specsPackages.${system}.pyra-specs
+            ];
+          } ''
+            set -euo pipefail
+            export HOME=$TMPDIR/home
+            mkdir -p "$HOME" "$TMPDIR/bad"
+            LIBDIR=$(lean --print-libdir)
+            export LEAN_SYSROOT="${pkgs.lean4}"
+            export LEAN_PATH="${specsPackages.${system}.pyra-specs}/lib/lean:$TMPDIR/bad:$LIBDIR"
+
+            # Positive gate on shipped PyraSpecs modules.
+            ${specsPackages.${system}.pyra-specs}/bin/pyra-kernel-gate PyraSpecs.Sharding PyraSpecs.RngTree
+
+            # Negative tooth 1: sorryAx must fail closed non-zero.
+            cat > "$TMPDIR/BadSorry.lean" << 'EOF'
+theorem bad_sorry : 1 + 1 = 2 := by sorry
+EOF
+            lean -o "$TMPDIR/bad/BadSorry.olean" "$TMPDIR/BadSorry.lean"
+            if ${specsPackages.${system}.pyra-specs}/bin/pyra-kernel-gate BadSorry 2>"$TMPDIR/sorry.err"; then
+              echo "ERROR: sorry was not rejected by pyra-kernel-gate" >&2
+              exit 1
+            fi
+            cat "$TMPDIR/sorry.err"
+            grep -q 'sorryAx' "$TMPDIR/sorry.err"
+
+            # Negative tooth 2: custom axiom must fail closed non-zero.
+            cat > "$TMPDIR/BadAxiom.lean" << 'EOF'
+axiom cheat : ∀ (P : Prop), P
+theorem bad_ax : 1 + 1 = 3 := cheat _
+EOF
+            lean -o "$TMPDIR/bad/BadAxiom.olean" "$TMPDIR/BadAxiom.lean"
+            if ${specsPackages.${system}.pyra-specs}/bin/pyra-kernel-gate BadAxiom 2>"$TMPDIR/axiom.err"; then
+              echo "ERROR: custom axiom was not rejected by pyra-kernel-gate" >&2
+              exit 1
+            fi
+            cat "$TMPDIR/axiom.err"
+            grep -q 'custom axiom declaration' "$TMPDIR/axiom.err"
+
+            # Negative tooth 3: unused custom axiom must fail closed non-zero.
+            cat > "$TMPDIR/BadUnusedAxiom.lean" << 'EOF'
+axiom unused_cheat : True
+EOF
+            lean -o "$TMPDIR/bad/BadUnusedAxiom.olean" "$TMPDIR/BadUnusedAxiom.lean"
+            if ${specsPackages.${system}.pyra-specs}/bin/pyra-kernel-gate BadUnusedAxiom 2>"$TMPDIR/unused.err"; then
+              echo "ERROR: unused custom axiom was not rejected by pyra-kernel-gate" >&2
+              exit 1
+            fi
+            cat "$TMPDIR/unused.err"
+            grep -q 'custom axiom declaration' "$TMPDIR/unused.err"
+
+            cp "${specsPackages.${system}.pyra-specs}/share/pyra/tables.json" "$out"
+          '';
         }
       );
     };
