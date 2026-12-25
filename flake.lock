@@ -7,17 +7,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1797195683,
-        "narHash": "sha256-9udcQrp1yHwg5ALDxSPLEIJn6QC49COtg2d30b2XkX4=",
+        "lastModified": 1798215663,
+        "narHash": "sha256-R4Cc8u1QO6crxatQdOSGeKJ7EPvAHAnR5hEPZtJDtAM=",
         "owner": "Hedronite",
         "repo": "carat",
-        "rev": "e9bd42126d85a78024d62f0caa050054aa6e24d1",
+        "rev": "26d33601a161fbc1a2fa540b358b197f550f5250",
         "type": "github"
       },
       "original": {
         "owner": "Hedronite",
         "repo": "carat",
-        "rev": "e9bd42126d85a78024d62f0caa050054aa6e24d1",
+        "rev": "26d33601a161fbc1a2fa540b358b197f550f5250",
         "type": "github"
       }
     },

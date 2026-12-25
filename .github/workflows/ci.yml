@@ -26,13 +26,13 @@ jobs:
         run: nix flake check --print-build-logs --max-silent-time 600
       - name: Build the carat datums
         run: |
-          for datum in carat-smoke carat-pyra-slot carat-pyra-dlpack-guard; do
+          for datum in carat-smoke carat-pyra-slot carat-pyra-dlpack-guard carat-pyra-ring; do
             nix build --print-build-logs ".#checks.x86_64-linux.$datum"
           done
       - name: carat datum closures have no bun
         run: |
           bun_pat='[-/]bun(-|$)'
-          for datum in carat-smoke carat-pyra-slot carat-pyra-dlpack-guard; do
+          for datum in carat-smoke carat-pyra-slot carat-pyra-dlpack-guard carat-pyra-ring; do
             check=".#checks.x86_64-linux.$datum"
             out=$(nix path-info -r "$check")
             drv=$(nix path-info --derivation "$check")

@@ -7,7 +7,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     # Carat M1.5 flake (C dialect judge). Exact commit, never a branch or path.
     carat = {
-      url = "github:Hedronite/carat/e9bd42126d85a78024d62f0caa050054aa6e24d1";
+      url = "github:Hedronite/carat/26d33601a161fbc1a2fa540b358b197f550f5250";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Rust packaging for the shared-memory spine.
@@ -68,6 +68,13 @@
           src = ./abi;
           header = "pyra_dlpack_guard.h";
           impl = "pyra_dlpack_guard.c";
+          lockfile = ./abi/datum.lock;
+        };
+        carat-pyra-ring = carat.lib.${system}.buildDatum {
+          name = "pyra_ring";
+          src = ./abi;
+          header = "pyra_ring.h";
+          impl = "pyra_ring.c";
           lockfile = ./abi/datum.lock;
         };
       });
@@ -351,7 +358,7 @@
           python-gate-runs = pyraRuns;
           # Carat datums: datum diff, CBMC proof, static check, then a verified
           # archive. Pure sandbox, zero network, zero Bun.
-          inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard;
+          inherit (datumPackages.${system}) carat-smoke carat-pyra-slot carat-pyra-dlpack-guard carat-pyra-ring;
           inherit (rustPackages.${system}) pyra-spine-test pyra-dlpack-torch;
         }
       );
