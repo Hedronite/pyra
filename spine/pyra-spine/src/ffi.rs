@@ -12,14 +12,21 @@ pub mod pyra_slot {
 pub mod pyra_dlpack_guard {
     include!(concat!(env!("OUT_DIR"), "/pyra_dlpack_guard.rs"));
 }
+pub mod pyra_ring {
+    include!(concat!(env!("OUT_DIR"), "/pyra_ring.rs"));
+}
 
 const _: () = pyra_slot::assert_datum_hash("fc1f637f54a14ba2");
 const _: () = pyra_dlpack_guard::assert_datum_hash("486a7a4a7f854267");
+const _: () = pyra_ring::assert_datum_hash("633daca237bffae4");
 
 pub type PyraSlot = pyra_slot::pyra_slot_t;
 pub type SlotLease = pyra_slot::slot_lease;
 pub type DlpackSpan = pyra_dlpack_guard::dlpack_span;
+pub type PyraRing = pyra_ring::pyra_ring_t;
+pub type RingEntry = pyra_ring::ring_entry;
 pub use pyra_dlpack_guard::pyra_dlpack_guard_accepts;
+pub const PYRA_RING_CAP: usize = pyra_ring::PYRA_RING_CAP as usize;
 pub const PYRA_SLOT_MAX_NDIM: usize = pyra_slot::PYRA_SLOT_MAX_NDIM as usize;
 pub const PYRA_DLPACK_MAX_NDIM: usize = pyra_dlpack_guard::PYRA_DLPACK_MAX_NDIM as usize;
 pub const PYRA_SLOT_EMPTY: u8 = pyra_slot::PYRA_SLOT_EMPTY as u8;
