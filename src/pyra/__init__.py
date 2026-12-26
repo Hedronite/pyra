@@ -8,7 +8,25 @@ from importlib.metadata import version
 from rich.console import Console
 from rich.table import Table
 
-from .sdk import KernelMeta, PyraArenaView, TaskMeta, rlvr_kernel, task
+from .checkpoint import CheckpointIntegrityError, CheckpointManager
+from .metrics import (
+    MetricsSink,
+    check_collapse,
+    policy_gate,
+    sanitize_markers,
+    typesafe_confidence,
+)
+from .sdk import (
+    DoorbellAck,
+    DoorbellError,
+    KernelMeta,
+    PyraArenaView,
+    PyraDoorbellClient,
+    StaleEpochError,
+    TaskMeta,
+    rlvr_kernel,
+    task,
+)
 from .specs import (
     collective_peer,
     mix_combine,
@@ -20,20 +38,31 @@ from .specs import (
 )
 
 __all__ = [
+    "CheckpointIntegrityError",
+    "CheckpointManager",
+    "DoorbellAck",
+    "DoorbellError",
     "KernelMeta",
+    "MetricsSink",
     "PyraArenaView",
+    "PyraDoorbellClient",
+    "StaleEpochError",
     "TaskMeta",
+    "check_collapse",
     "collective_peer",
     "greet",
     "main",
     "mix_combine",
+    "policy_gate",
     "rlvr_kernel",
     "rng_key",
+    "sanitize_markers",
     "shard_decode",
     "shard_encode",
     "split_mix64",
     "square",
     "task",
+    "typesafe_confidence",
     "verify_tables",
 ]
 
