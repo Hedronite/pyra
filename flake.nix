@@ -947,6 +947,227 @@ with open(os.environ["out"], "w") as f:
     f.write("\n")
 PYEOF
           '';
+          pyra-supervise-chaos = pkgs.runCommand "pyra-supervise-chaos" {
+            nativeBuildInputs = [
+              controlPackages.${system}.pyra-control
+              rustPackages.${system}.pyra-spine
+              pkgs.python3
+              pkgs.coreutils
+            ];
+          } ''
+            set -euo pipefail
+            CTRL="${controlPackages.${system}.pyra-control}"
+            SPINE="${rustPackages.${system}.pyra-spine}"
+
+            # Zero NIF shared libraries in pyra-control.
+            nifs=$(find "$CTRL" \( -name '*.so' -o -name '*.dylib' \))
+            if [ -n "$nifs" ]; then
+              echo "ERROR: NIF binaries found in pyra-control:" >&2
+              echo "$nifs" >&2
+              exit 1
+            fi
+
+            python3 - << 'PYEOF'
+import importlib.util, json, os, signal, subprocess, sys, time
+
+CTRL = "${controlPackages.${system}.pyra-control}/bin/pyra-control"
+SPINE = "${rustPackages.${system}.pyra-spine}/bin/pyra-spine"
+SRC = "${self}/src/pyra"
+TMP = os.environ["TMPDIR"]
+
+def load_mod(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(SRC, filename))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+ckpt_mod = load_mod("pyra_checkpoint", "checkpoint.py")
+metrics_mod = load_mod("pyra_metrics", "metrics.py")
+sdk_mod = load_mod("pyra_sdk", "sdk.py")
+
+# 1. Pure-Python ergonomics unit tests
+unit_dir = os.path.join(TMP, "unit_ckpt")
+cm = ckpt_mod.CheckpointManager(unit_dir, keep_last=1)
+saved = cm.save(
+    step=40,
+    epoch=1,
+    rng_key=42,
+    metrics={"loss": 0.25},
+    model_sha="deadbeef",
+    save_adapter_fn=lambda p: open(p, "wb").write(b"fake-adapter-v1"),
+)
+assert saved["adapter_file"].endswith(".safetensors")
+path, loaded = cm.resume(expected_model_sha="deadbeef")
+assert loaded["adapter_sha256"] == saved["adapter_sha256"]
+with open(path, "wb") as f:
+    f.write(b"tampered-bytes")
+try:
+    cm.resume(expected_model_sha="deadbeef")
+    raise AssertionError("expected CheckpointIntegrityError on tamper")
+except ckpt_mod.CheckpointIntegrityError:
+    pass
+
+sink = metrics_mod.MetricsSink(os.path.join(unit_dir, "m.jsonl"))
+sink.write({"step": 1, "loss": 0.9})
+assert len(sink.read_all()) == 1
+assert "<|channel>" not in metrics_mod.sanitize_markers("hi <|channel>thought<turn|> <|x|>")
+assert abs(metrics_mod.typesafe_confidence([0.25, 0.25, 0.25, 0.25])) < 1e-9
+assert abs(metrics_mod.typesafe_confidence([1.0, 0.0, 0.0, 0.0]) - 1.0) < 1e-9
+assert metrics_mod.policy_gate(["a", "b", "c"], [0.5, 0.3, 0.2])["choice"] == "cannot_tell"
+assert metrics_mod.policy_gate(["a", "b", "c"], [0.85, 0.1, 0.05])["choice"] == "a"
+assert metrics_mod.check_collapse(0.0) is True
+assert metrics_mod.check_collapse(1e-6) is True
+assert metrics_mod.check_collapse(float("nan")) is True
+assert metrics_mod.check_collapse(2.5) is False
+assert metrics_mod.validate_probs([0.4, 0.6]) is True
+assert metrics_mod.validate_probs([0.4, 0.7]) is False
+assert metrics_mod.macro_f1(["a", "b"], ["a", "b"], ["a", "b"]) == 1.0
+assert metrics_mod.brier_score(["a"], [[1.0, 0.0]], ["a", "b"]) == 0.0
+assert metrics_mod.ece_15(["a"], [[1.0, 0.0]], ["a", "b"]) == 0.0
+t_fit = metrics_mod.fit_temperature([[8.0, -8.0], [-8.0, 8.0]], ["a", "b"], [["a", "b"], ["a", "b"]])
+assert 0.25 <= t_fit <= 5.0
+
+# 2. Live SIGKILL chaos through Gleam OTP pyra-control --mode supervise
+worker_py = os.path.join(TMP, "sup_worker.py")
+ckpt_dir = os.path.join(TMP, "sup_ckpt")
+ready_file = os.path.join(TMP, "sup_ready.json")
+spine_pid_file = os.path.join(TMP, "sup_spine.pid")
+worker_pid_file = os.path.join(TMP, "sup_worker.pid")
+sock = os.path.join(TMP, "sup.sock")
+assert len(sock.encode("utf-8")) <= 103, f"socket too long: {sock}"
+
+worker_lines = [
+    "import importlib.util, json, os, sys, time",
+    "def load_mod(name, path):",
+    "    spec = importlib.util.spec_from_file_location(name, path)",
+    "    mod = importlib.util.module_from_spec(spec)",
+    "    sys.modules[name] = mod",
+    "    spec.loader.exec_module(mod)",
+    "    return mod",
+    f"ckpt_mod = load_mod('pyra_checkpoint', {os.path.join(SRC, 'checkpoint.py')!r})",
+    f"sdk_mod = load_mod('pyra_sdk', {os.path.join(SRC, 'sdk.py')!r})",
+    "sock = os.environ['PYRA_SPINE_SOCKET']",
+    "epoch = int(os.environ['PYRA_EPOCH'])",
+    "resume = os.environ['PYRA_RESUME']",
+    "restarts = int(os.environ['PYRA_RESTART_COUNT'])",
+    "ckpt_dir, ready_file = sys.argv[1], sys.argv[2]",
+    "client = sdk_mod.PyraDoorbellClient(sock, worker_id=1)",
+    "pong = client.ping()",
+    "assert pong.epoch == epoch, (pong, epoch)",
+    "cm = ckpt_mod.CheckpointManager(ckpt_dir, keep_last=2)",
+    "if resume == '0':",
+    "    assert restarts == 0 and epoch == 1",
+    "    ack = client.submit_batch(epoch=epoch, cursor=0, trace_tag='sup-test')",
+    "    assert ack.next_cursor == 1, ack",
+    "    cm.save(step=1, epoch=epoch, cursor=0, rng_key=11, metrics={'loss': 1.0}, model_sha='m1', adapter_bytes=b'sup-ckpt-v1')",
+    "    with open(ready_file + '.tmp', 'w', encoding='utf-8') as rf:",
+    "        json.dump({'pid': os.getpid(), 'epoch': epoch}, rf)",
+    "    os.replace(ready_file + '.tmp', ready_file)",
+    "    time.sleep(15)",
+    "    sys.exit(2)",
+    "else:",
+    "    assert resume == '1' and restarts == 1 and epoch == 2",
+    "    try:",
+    "        client.submit_batch(epoch=1, cursor=1, trace_tag='sup-stale')",
+    "        raise AssertionError('expected StaleEpochError')",
+    "    except sdk_mod.StaleEpochError as exc:",
+    "        assert exc.sent_epoch == 1 and exc.active_epoch == 2",
+    "    apath, meta = cm.resume(expected_model_sha='m1')",
+    "    assert open(apath, 'rb').read() == b'sup-ckpt-v1'",
+    "    ack = client.submit_batch(epoch=epoch, cursor=meta['cursor'] + 1, trace_tag='sup-test')",
+    "    assert ack.next_cursor == 2, ack",
+    "    q = client.query_committed()",
+    "    assert q.committed_count == 2 and q.epoch == 2, q",
+    "    sys.exit(0)",
+]
+with open(worker_py, "w", encoding="utf-8") as f:
+    f.write("\n".join(worker_lines) + "\n")
+
+def wait_int(path, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            txt = open(path, encoding="utf-8").read().strip()
+            if txt:
+                return int(txt)
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+def wait_file(path, proc, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return json.loads(open(path, encoding="utf-8").read())
+        if proc.poll() is not None:
+            out, err = proc.communicate(timeout=5)
+            raise AssertionError(f"pyra-control exited early rc={proc.returncode} out={out!r} err={err!r}")
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+proc = subprocess.Popen(
+    [
+        CTRL,
+        "--mode", "supervise",
+        "--socket", sock,
+        "--spine-bin", SPINE,
+        "--worker-bin", sys.executable,
+        "--worker-arg", worker_py,
+        "--worker-arg", ckpt_dir,
+        "--worker-arg", ready_file,
+        "--max-restarts", "2",
+        "--spine-pid-file", spine_pid_file,
+        "--pid-file", worker_pid_file,
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    spine_pid = wait_int(spine_pid_file)
+    init_wpid = wait_int(worker_pid_file)
+    ready = wait_file(ready_file, proc)
+    assert ready["pid"] == init_wpid and ready["epoch"] == 1
+    os.kill(spine_pid, 0)
+    os.kill(init_wpid, signal.SIGKILL)
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, f"rc={proc.returncode} out={out!r} err={err!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+
+lines = [ln for ln in out.splitlines() if ln.strip()]
+assert len(lines) == 1, f"expected 1 JSON line, got out={out!r} err={err!r}"
+summary = json.loads(lines[0])
+assert summary["spine_pid"] == spine_pid, (summary, spine_pid)
+assert summary["initial_worker_pid"] == init_wpid, (summary, init_wpid)
+assert summary["final_worker_pid"] != init_wpid, summary
+assert summary["initial_epoch"] == 1, summary
+assert summary["final_epoch"] == 2, summary
+assert summary["restarts"] == 1, summary
+assert summary["committed_batches"] == 2, summary
+assert len(summary["digest_hex"]) == 24, summary
+assert not os.path.exists(sock), "sup.sock leaked after exit"
+
+with open(os.environ["out"], "w", encoding="utf-8") as f:
+    json.dump({
+        "committed_batches": 2,
+        "digest_hex": summary["digest_hex"],
+        "ergonomics_unit_tests": True,
+        "final_epoch": 2,
+        "initial_epoch": 1,
+        "ok": True,
+        "restarts": 1,
+        "socket_unlinked": True,
+        "spine_survived": True,
+        "stale_epoch_rejected": True,
+        "worker_restarted": True,
+        "zero_nifs": True,
+    }, f, sort_keys=True)
+    f.write("\n")
+PYEOF
+          '';
           pyra-m4a-rlvr =
             let
               rlvrPython = pkgs.python314.withPackages (ps: [

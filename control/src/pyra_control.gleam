@@ -20,6 +20,7 @@ pub type RunMode {
   ModeWorkload
   ModeVerifierChaos
   ModeRlvr
+  ModeSupervise
 }
 
 pub type DoorbellOp {
@@ -179,6 +180,9 @@ pub type ControlConfig {
     pause_ms: OptInt,
     fenced_file: OptStr,
     release_file: OptStr,
+    worker_bin: OptStr,
+    worker_args: List(String),
+    pid_file: OptStr,
     max_restarts: Int,
   )
 }
@@ -201,6 +205,9 @@ pub fn default_config() -> ControlConfig {
     pause_ms: NoInt,
     fenced_file: NoStr,
     release_file: NoStr,
+    worker_bin: NoStr,
+    worker_args: [],
+    pid_file: NoStr,
     max_restarts: 16,
   )
 }
@@ -221,6 +228,8 @@ fn parse_args_loop(
       parse_args_loop(rest, ControlConfig(..cfg, mode: ModeVerifierChaos))
     ["--mode", "rlvr", ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, mode: ModeRlvr))
+    ["--mode", "supervise", ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, mode: ModeSupervise))
     ["--mode", val, ..] -> Error("unknown --mode value: " <> val)
     ["--socket", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, socket: SomeStr(val)))
@@ -270,6 +279,12 @@ fn parse_args_loop(
       parse_args_loop(rest, ControlConfig(..cfg, fenced_file: SomeStr(val)))
     ["--release-file", val, ..rest] ->
       parse_args_loop(rest, ControlConfig(..cfg, release_file: SomeStr(val)))
+    ["--worker-bin", val, ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, worker_bin: SomeStr(val)))
+    ["--worker-arg", val, ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, worker_args: [val, ..cfg.worker_args]))
+    ["--pid-file", val, ..rest] ->
+      parse_args_loop(rest, ControlConfig(..cfg, pid_file: SomeStr(val)))
     ["--max-restarts", val, ..rest] ->
       case parse_int(val) {
         Ok(n) ->
@@ -295,6 +310,7 @@ pub fn validate_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
                 ModeWorkload -> validate_workload_config(c1)
                 ModeVerifierChaos -> validate_verifier_config(c1)
                 ModeRlvr -> validate_rlvr_config(c1)
+                ModeSupervise -> validate_supervise_config(c1)
               }
             }
           }
@@ -355,6 +371,7 @@ pub fn config_mode_name(cfg: ControlConfig) -> String {
     ModeWorkload -> "workload"
     ModeVerifierChaos -> "verifier-chaos"
     ModeRlvr -> "rlvr"
+    ModeSupervise -> "supervise"
   }
 }
 
@@ -407,6 +424,18 @@ pub fn config_fenced_file(cfg: ControlConfig) -> String {
 
 pub fn config_release_file(cfg: ControlConfig) -> String {
   opt_str_or(cfg.release_file, "")
+}
+
+pub fn config_worker_bin(cfg: ControlConfig) -> String {
+  opt_str_or(cfg.worker_bin, "")
+}
+
+pub fn config_worker_args(cfg: ControlConfig) -> List(String) {
+  cfg.worker_args
+}
+
+pub fn config_pid_file(cfg: ControlConfig) -> String {
+  opt_str_or(cfg.pid_file, "")
 }
 
 pub fn config_total_batches(cfg: ControlConfig) -> Int {
@@ -966,6 +995,83 @@ fn chaos_args(cfg: ControlConfig) -> List(String) {
     NoInt -> []
   }
   append_list(a1, append_list(a2, a3))
+}
+
+fn reverse_list(xs: List(a), acc: List(a)) -> List(a) {
+  case xs {
+    [] -> acc
+    [head, ..tail] -> reverse_list(tail, [head, ..acc])
+  }
+}
+
+fn validate_supervise_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
+  case cfg.max_restarts < 0 {
+    True -> Error("--max-restarts must be >= 0")
+    False ->
+      case cfg.worker_bin {
+        NoStr -> Error("missing required --worker-bin for --mode supervise")
+        SomeStr("") -> Error("--worker-bin must be non-empty")
+        SomeStr(wb) ->
+          Ok(ControlConfig(
+            ..cfg,
+            worker_bin: SomeStr(wb),
+            worker_args: reverse_list(cfg.worker_args, []),
+          ))
+      }
+  }
+}
+
+pub type SuperviseDecision {
+  SuperviseQuery
+  SuperviseFenceAndRespawn(Int)
+  SuperviseFail(String)
+}
+
+pub fn on_supervise_exit(
+  restarts: Int,
+  max_restarts: Int,
+  status: Int,
+) -> SuperviseDecision {
+  case status == 0 {
+    True -> SuperviseQuery
+    False ->
+      case restarts < max_restarts {
+        True -> SuperviseFenceAndRespawn(restarts + 1)
+        False ->
+          SuperviseFail(
+            "supervised worker failed with status "
+            <> int_to_string(status)
+            <> " and exceeded --max-restarts",
+          )
+      }
+  }
+}
+
+pub fn on_supervise_fence_reply(reply_bytes: BitArray) -> Result(Int, String) {
+  case decode_frame(reply_bytes) {
+    Ok(DoorbellFrame(OpAck, _, _, new_epoch, _, _, _)) -> Ok(new_epoch)
+    Ok(other) ->
+      Error(
+        "unexpected OP_FENCE_EPOCH reply op="
+        <> int_to_string(op_to_int(other.op)),
+      )
+    Error(msg) -> Error(msg)
+  }
+}
+
+pub fn on_supervise_query_reply(
+  reply_bytes: BitArray,
+) -> Result(#(Int, Int, BitArray), String) {
+  case decode_frame(reply_bytes) {
+    Ok(DoorbellFrame(OpAck, _, _, epoch, committed, _, digest)) ->
+      Ok(#(epoch, committed, digest))
+    Ok(other) ->
+      Error(
+        "unexpected OP_QUERY_COMMITTED reply op="
+        <> int_to_string(op_to_int(other.op)),
+      )
+    Error(msg) -> Error(msg)
+  }
 }
 
 fn append_list(xs: List(a), ys: List(a)) -> List(a) {

@@ -17,6 +17,7 @@
     start_workload_coord/2,
     start_verifier_monitor/2,
     start_rlvr_coord/2,
+    start_supervise_coord/2,
     init/1,
     handle_call/3,
     handle_cast/2,
@@ -30,6 +31,7 @@
 -define(COORD_NAME, pyra_workload_coordinator).
 -define(VERIFIER_NAME, pyra_verifier_monitor).
 -define(RLVR_NAME, pyra_rlvr_coordinator).
+-define(SUPERVISE_NAME, pyra_supervise_coordinator).
 
 %% -------------------------------------------------------------------------
 %% Primitives called by Gleam
@@ -102,7 +104,7 @@ run_supervisor(Cfg) ->
                     io:format(standard_error, "pyra-control supervisor exited: ~p~n", [Reason]),
                     erlang:halt(1, [{flush, true}]),
                     1
-            after 180000 ->
+            after case pyra_control:config_mode_name(Cfg) of <<"supervise">> -> 1800000; _ -> 180000 end ->
                 stop_supervisor(SupPid, MonRef),
                 io:format(standard_error, "pyra-control timed out~n", []),
                 erlang:halt(1, [{flush, true}]),
@@ -136,6 +138,9 @@ start_verifier_monitor(Cfg, Waiter) ->
 start_rlvr_coord(Cfg, Waiter) ->
     gen_server:start_link({local, ?RLVR_NAME}, ?MODULE, {rlvr, Cfg, Waiter}, []).
 
+start_supervise_coord(Cfg, Waiter) ->
+    gen_server:start_link({local, ?SUPERVISE_NAME}, ?MODULE, {supervise, Cfg, Waiter}, []).
+
 %% -------------------------------------------------------------------------
 %% Combined OTP callbacks (tagged init/1 for supervisor & gen_server roles)
 %% -------------------------------------------------------------------------
@@ -168,6 +173,15 @@ init({sup, Cfg, Waiter}) ->
             #{
                 id => pyra_rlvr_coordinator,
                 start => {?MODULE, start_rlvr_coord, [Cfg, Waiter]},
+                restart => temporary,
+                shutdown => 15000,
+                type => worker,
+                modules => [?MODULE]
+            };
+        <<"supervise">> ->
+            #{
+                id => pyra_supervise_coordinator,
+                start => {?MODULE, start_supervise_coord, [Cfg, Waiter]},
                 restart => temporary,
                 shutdown => 15000,
                 type => worker,
@@ -255,6 +269,26 @@ init({verifier, Cfg, Waiter}) ->
         restarts => 0,
         pre_kill_valid_ok => false,
         pre_kill_f2_rejected => 0,
+        stopping => false
+    }};
+
+init({supervise, Cfg, Waiter}) ->
+    process_flag(trap_exit, true),
+    Info = gen_server:call(?SPINE_NAME, get_info, 10000),
+    SpinePid = maps:get(spine_pid, Info),
+    InitEpoch = maps:get(initial_epoch, Info),
+    self() ! start_supervised_worker,
+    {ok, #{
+        role => supervise,
+        cfg => Cfg,
+        waiter => Waiter,
+        spine_pid => SpinePid,
+        initial_epoch => InitEpoch,
+        current_epoch => InitEpoch,
+        worker_port => undefined,
+        initial_worker_pid => undefined,
+        current_worker_pid => undefined,
+        restarts => 0,
         stopping => false
     }};
 
@@ -416,6 +450,42 @@ handle_info({Port, {exit_status, Code}}, #{role := rlvr, verifier_port := Port, 
         iolist_to_binary(io_lib:format("pyra-verifier exited unexpectedly: ~p", [Code]))
     );
 
+%% Generic SuperviseCoordinator info (--mode supervise)
+handle_info(start_supervised_worker, #{role := supervise, cfg := Cfg} = State) ->
+    Epoch = maps:get(current_epoch, State),
+    Restarts = maps:get(restarts, State),
+    case spawn_supervised_worker(Cfg, Epoch, Restarts) of
+        {ok, Port, OsPid} ->
+            ok = write_int_file(pyra_control:config_pid_file(Cfg), OsPid),
+            InitPid = case maps:get(initial_worker_pid, State) of
+                undefined -> OsPid;
+                Existing -> Existing
+            end,
+            {noreply, State#{
+                worker_port => Port,
+                initial_worker_pid => InitPid,
+                current_worker_pid => OsPid
+            }};
+        {error, Reason} ->
+            fail_supervise_and_stop(State, Reason)
+    end;
+handle_info({Port, {data, _}}, #{role := supervise, worker_port := Port} = State) ->
+    {noreply, State};
+handle_info({Port, {exit_status, _Code}}, #{role := supervise, worker_port := Port, stopping := true} = State) ->
+    {noreply, State#{worker_port => undefined}};
+handle_info({Port, {exit_status, Status}}, #{role := supervise, worker_port := Port, stopping := false, cfg := Cfg} = State) ->
+    Restarts0 = maps:get(restarts, State),
+    MaxRestarts = pyra_control:config_max_restarts(Cfg),
+    State1 = State#{worker_port => undefined},
+    case pyra_control:on_supervise_exit(Restarts0, MaxRestarts, Status) of
+        supervise_query ->
+            finish_supervise_query(State1);
+        {supervise_fence_and_respawn, NextRestarts} ->
+            handle_supervise_fence_respawn(State1#{restarts => NextRestarts});
+        {supervise_fail, Reason} ->
+            fail_supervise_and_stop(State1, Reason)
+    end;
+
 handle_info(_Msg, State) ->
     {noreply, State}.
 
@@ -430,6 +500,10 @@ terminate(_Reason, #{role := verifier, verifier_port := Port, current_verifier_p
 terminate(_Reason, #{role := rlvr, stopping := false} = State) ->
     _ = stop_verifier_port(maps:get(verifier_port, State), maps:get(verifier_pid, State)),
     _ = stop_grader_port(maps:get(grader_port, State), maps:get(final_grader_pid, State)),
+    ok;
+terminate(_Reason, #{role := supervise, worker_port := Port, current_worker_pid := WPid, stopping := false})
+        when Port =/= undefined ->
+    _ = stop_pid_port(Port, WPid, 5000),
     ok;
 terminate(_Reason, _State) ->
     ok.
@@ -789,6 +863,100 @@ wait_worker_zero(Port, Deadline) ->
 
 format_reward(R) when R >= 1.0 -> "1.0";
 format_reward(_) -> "0.0".
+
+%% -------------------------------------------------------------------------
+%% Generic --mode supervise helpers
+%% -------------------------------------------------------------------------
+
+spawn_supervised_worker(Cfg, Epoch, Restarts) ->
+    WorkerBin = binary_to_list(pyra_control:config_worker_bin(Cfg)),
+    Args = [binary_to_list(A) || A <- pyra_control:config_worker_args(Cfg)],
+    Sock = binary_to_list(pyra_control:config_socket(Cfg)),
+    ResumeFlag = case Restarts of 0 -> "0"; _ -> "1" end,
+    Env = [
+        {"PYRA_SPINE_SOCKET", Sock},
+        {"PYRA_EPOCH", integer_to_list(Epoch)},
+        {"PYRA_RESUME", ResumeFlag},
+        {"PYRA_RESTART_COUNT", integer_to_list(Restarts)}
+    ],
+    try
+        Port = open_port(
+            {spawn_executable, WorkerBin},
+            [{args, Args}, {env, Env}, binary, exit_status, use_stdio]
+        ),
+        case erlang:port_info(Port, os_pid) of
+            {os_pid, OsPid} ->
+                {ok, Port, OsPid};
+            undefined ->
+                catch port_close(Port),
+                {error, <<"supervised worker exited before os_pid could be read">>}
+        end
+    catch
+        error:Reason ->
+            {error, iolist_to_binary(io_lib:format("failed to spawn worker ~s: ~p", [WorkerBin, Reason]))}
+    end.
+
+handle_supervise_fence_respawn(#{cfg := Cfg} = State) ->
+    case gen_server:call(?SPINE_NAME, {doorbell, pyra_control:fence_frame()}, 10000) of
+        {ok, ReplyBytes} ->
+            case pyra_control:on_supervise_fence_reply(ReplyBytes) of
+                {ok, NewEpoch} ->
+                    Restarts = maps:get(restarts, State),
+                    case spawn_supervised_worker(Cfg, NewEpoch, Restarts) of
+                        {ok, Port, OsPid} ->
+                            ok = write_int_file(pyra_control:config_pid_file(Cfg), OsPid),
+                            {noreply, State#{
+                                worker_port => Port,
+                                current_worker_pid => OsPid,
+                                current_epoch => NewEpoch
+                            }};
+                        {error, Reason} ->
+                            fail_supervise_and_stop(State#{current_epoch => NewEpoch}, Reason)
+                    end;
+                {error, Msg} ->
+                    fail_supervise_and_stop(State, Msg)
+            end;
+        {error, Err} ->
+            fail_supervise_and_stop(State, iolist_to_binary(io_lib:format("supervise fence failed: ~p", [Err])))
+    end.
+
+finish_supervise_query(#{waiter := Waiter} = State) ->
+    case gen_server:call(?SPINE_NAME, {doorbell, pyra_control:query_committed_frame()}, 10000) of
+        {ok, ReplyBytes} ->
+            case pyra_control:on_supervise_query_reply(ReplyBytes) of
+                {ok, {FinalEpoch, Committed, DigestBin}} ->
+                    ok = gen_server:call(?SPINE_NAME, stop_spine, 15000),
+                    Summary = #{
+                        spine_pid => maps:get(spine_pid, State),
+                        initial_worker_pid => maps:get(initial_worker_pid, State),
+                        final_worker_pid => maps:get(current_worker_pid, State),
+                        initial_epoch => maps:get(initial_epoch, State),
+                        final_epoch => FinalEpoch,
+                        restarts => maps:get(restarts, State),
+                        committed_batches => Committed,
+                        digest_hex => list_to_binary(bytes_to_hex(DigestBin))
+                    },
+                    JsonBin = iolist_to_binary(json:encode(Summary)),
+                    Waiter ! {pyra_done, {ok, JsonBin}},
+                    {stop, normal, State#{stopping => true}};
+                {error, Msg} ->
+                    fail_supervise_and_stop(State, Msg)
+            end;
+        {error, Err} ->
+            fail_supervise_and_stop(State, iolist_to_binary(io_lib:format("supervise query failed: ~p", [Err])))
+    end.
+
+fail_supervise_and_stop(#{waiter := Waiter} = State, Reason) ->
+    catch gen_server:call(?SPINE_NAME, stop_spine, 10000),
+    Waiter ! {pyra_done, {error, Reason}},
+    {stop, normal, State#{stopping => true}}.
+
+stop_pid_port(undefined, _Pid, _TimeoutMs) -> ok;
+stop_pid_port(Port, Pid, TimeoutMs) ->
+    catch os:cmd("kill -TERM " ++ integer_to_list(Pid) ++ " 2>/dev/null || true"),
+    wait_port_exit_timeout(Port, TimeoutMs),
+    catch port_close(Port),
+    ok.
 
 spawn_verifier(VerifierBin) ->
     Port = open_port(

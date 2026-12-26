@@ -2,7 +2,7 @@
 
 Verifies multi-step PyTorch autograd + SGD loss decrease (on Apple Silicon MPS
 when available outside sandbox, or CPU fallback inside sandbox), zero-copy
-`pyra_native` SHM DLPack pointer identity, and optional `mlx` availability.
+`pyra_native` SHM DLPack pointer identity, and honest `mlx` + Metal status.
 """
 
 from __future__ import annotations
@@ -27,13 +27,15 @@ def resolve_device(requested: str, torch_mod) -> str:
     return "mps" if mps_ok else "cpu"
 
 
-def probe_mlx() -> tuple[bool, str | None]:
+def probe_mlx() -> tuple[bool, str | None, bool, str | None]:
     try:
         import mlx.core as mx  # type: ignore[import-not-found]
 
-        return True, getattr(mx, "__version__", "unknown")
+        metal_ok = bool(mx.metal.is_available())
+        default_dev = str(mx.default_device())
+        return True, getattr(mx, "__version__", "unknown"), metal_ok, default_dev
     except Exception:
-        return False, None
+        return False, None, False, None
 
 
 @task(name="ml_smoke", deterministic=True)
@@ -76,7 +78,7 @@ def run_smoke(device_req: str, steps: int) -> dict[str, object]:
     if not (losses[-1] < losses[0]):
         raise RuntimeError(f"loss did not decrease: {losses}")
 
-    mlx_ok, mlx_ver = probe_mlx()
+    mlx_ok, mlx_ver, mlx_metal_ok, mlx_dev = probe_mlx()
     return {
         "ok": True,
         "device": dev_name,
@@ -85,6 +87,8 @@ def run_smoke(device_req: str, steps: int) -> dict[str, object]:
         "torch_version": torch.__version__,
         "mlx_available": mlx_ok,
         "mlx_version": mlx_ver,
+        "mlx_metal_available": mlx_metal_ok,
+        "mlx_default_device": mlx_dev,
         "steps": steps,
         "losses": losses,
         "loss_decreased": True,
