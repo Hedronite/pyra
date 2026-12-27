@@ -104,7 +104,7 @@ run_supervisor(Cfg) ->
                     io:format(standard_error, "pyra-control supervisor exited: ~p~n", [Reason]),
                     erlang:halt(1, [{flush, true}]),
                     1
-            after case pyra_control:config_mode_name(Cfg) of <<"supervise">> -> 1800000; _ -> 180000 end ->
+            after timeout_ms(pyra_control:config_timeout_ms(Cfg)) ->
                 stop_supervisor(SupPid, MonRef),
                 io:format(standard_error, "pyra-control timed out~n", []),
                 erlang:halt(1, [{flush, true}]),
@@ -115,6 +115,16 @@ run_supervisor(Cfg) ->
             erlang:halt(1, [{flush, true}]),
             1
     end.
+
+%% Wall-clock supervisor timeout from `--timeout-ms` (0 = Erlang `infinity`).
+%% Defaults come from `pyra_control:config_timeout_ms/1`: no timeout for
+%% `--mode supervise`, 180000 ms otherwise.
+timeout_ms(0) ->
+    infinity;
+timeout_ms(N) when is_integer(N), N > 0 ->
+    N;
+timeout_ms(_) ->
+    180000.
 
 stop_supervisor(SupPid, MonRef) ->
     catch exit(SupPid, shutdown),
