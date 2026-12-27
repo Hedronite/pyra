@@ -184,6 +184,7 @@ pub type ControlConfig {
     worker_args: List(String),
     pid_file: OptStr,
     max_restarts: Int,
+    timeout_ms: OptInt,
   )
 }
 
@@ -209,6 +210,7 @@ pub fn default_config() -> ControlConfig {
     worker_args: [],
     pid_file: NoStr,
     max_restarts: 16,
+    timeout_ms: NoInt,
   )
 }
 
@@ -291,11 +293,39 @@ fn parse_args_loop(
           parse_args_loop(rest, ControlConfig(..cfg, max_restarts: n))
         Error(msg) -> Error(msg)
       }
+    ["--timeout-ms", val, ..rest] ->
+      case parse_int(val) {
+        Ok(n) ->
+          case n < 0 {
+            True -> Error("--timeout-ms must be >= 0 (0 means no timeout)")
+            False ->
+              parse_args_loop(rest, ControlConfig(..cfg, timeout_ms: SomeInt(n)))
+          }
+        Error(_msg) -> Error("--timeout-ms must be an integer >= 0: " <> val)
+      }
     [other, ..] -> Error("unknown or incomplete argument: " <> other)
   }
 }
 
 pub fn validate_config(cfg: ControlConfig) -> Result(ControlConfig, String) {
+  case validate_timeout_ms(cfg) {
+    Error(msg) -> Error(msg)
+    Ok(checked) -> validate_config_socket(checked)
+  }
+}
+
+fn validate_timeout_ms(cfg: ControlConfig) -> Result(ControlConfig, String) {
+  case cfg.timeout_ms {
+    SomeInt(n) ->
+      case n < 0 {
+        True -> Error("--timeout-ms must be >= 0 (0 means no timeout)")
+        False -> Ok(cfg)
+      }
+    NoInt -> Ok(cfg)
+  }
+}
+
+fn validate_config_socket(cfg: ControlConfig) -> Result(ControlConfig, String) {
   case cfg.socket {
     NoStr -> Error("missing required --socket")
     SomeStr(sock) ->
@@ -447,6 +477,24 @@ pub fn config_total_batches(cfg: ControlConfig) -> Int {
 
 pub fn config_max_restarts(cfg: ControlConfig) -> Int {
   cfg.max_restarts
+}
+
+/// Effective supervisor wall-clock timeout in milliseconds.
+/// `0` means no timeout (Erlang `infinity`).
+/// Defaults to no timeout for `--mode supervise` (long ML training runs) and
+/// 180000 ms for workload / verifier-chaos / rlvr.
+pub fn config_timeout_ms(cfg: ControlConfig) -> Int {
+  case cfg.timeout_ms {
+    SomeInt(n) -> n
+    NoInt -> default_timeout_ms(cfg)
+  }
+}
+
+fn default_timeout_ms(cfg: ControlConfig) -> Int {
+  case cfg.mode {
+    ModeSupervise -> 0
+    _ -> 180000
+  }
 }
 
 fn opt_str_or(opt: OptStr, default: String) -> String {

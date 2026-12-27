@@ -1109,6 +1109,9 @@ proc = subprocess.Popen(
     [
         CTRL,
         "--mode", "supervise",
+        # --timeout-ms 0 = Erlang `infinity` (long ML runs must never time out).
+        # If 0 were treated as an immediate timeout this run would fail closed.
+        "--timeout-ms", "0",
         "--socket", sock,
         "--spine-bin", SPINE,
         "--worker-bin", sys.executable,
@@ -1150,6 +1153,27 @@ assert summary["committed_batches"] == 2, summary
 assert len(summary["digest_hex"]) == 24, summary
 assert not os.path.exists(sock), "sup.sock leaked after exit"
 
+# 3. --timeout-ms validation must fail closed (non-zero exit) on invalid values.
+for bad_val in ("-1", "abc"):
+    bad_sock = os.path.join(TMP, "bad_timeout.sock")
+    bad = subprocess.run(
+        [
+            CTRL,
+            "--mode", "supervise",
+            "--socket", bad_sock,
+            "--spine-bin", SPINE,
+            "--worker-bin", sys.executable,
+            "--timeout-ms", bad_val,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+    )
+    assert bad.returncode != 0, f"--timeout-ms {bad_val} must fail closed, rc={bad.returncode}"
+    assert "--timeout-ms" in bad.stderr, f"missing --timeout-ms error for {bad_val}: {bad.stderr!r}"
+    assert not os.path.exists(bad_sock), "invalid --timeout-ms started the spine"
+
 with open(os.environ["out"], "w", encoding="utf-8") as f:
     json.dump({
         "committed_batches": 2,
@@ -1162,6 +1186,8 @@ with open(os.environ["out"], "w", encoding="utf-8") as f:
         "socket_unlinked": True,
         "spine_survived": True,
         "stale_epoch_rejected": True,
+        "timeout_ms_infinity_ok": True,
+        "timeout_ms_invalid_fail_closed": True,
         "worker_restarted": True,
         "zero_nifs": True,
     }, f, sort_keys=True)
